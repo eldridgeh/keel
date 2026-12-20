@@ -13,8 +13,8 @@ Keel is a Kubernetes panel inside an IDE. The developer should be able to go fro
 
 ## Code
 
-The root is the installable plugin. The panel runs in an isolated frame. Route operations through `ui/bridge.js` and `main.mjs`. Keep Node code dependency-free. Scope every command to its intended context and namespace without changing the user's active kubeconfig. Prefer native Kubernetes and Helm behavior.
+The root is the installable plugin. The panel runs in an isolated frame. Route operations through `ui/bridge.js` and `main.mjs`. Bundle all JavaScript dependencies. Use the official asynchronous Kubernetes client, streaming HTTP and WebSockets. Keep the panel responsive during slow operations. Never require a kubectl installation. Scope every operation to its intended context and namespace without changing the user's active kubeconfig. Prefer native Kubernetes and Helm behavior.
 
 The agent message is a reviewable snapshot. Keep kubeconfig contents and Secret payloads out of it. Do not send on preview. Keep test data in `test/`.
 
-Change `ui/`, run `npm run build` and commit the updated `panel.html` together. Use the focused checks in the README. Keep credentials, dependencies, browser binaries, and build archives outside the release tree.
+Change sources, run `npm run build` and commit updated `panel.html` and `runtime/` together. Use the focused checks in the README. Keep credentials, node_modules, browser binaries and build archives outside the release tree.

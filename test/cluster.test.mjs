@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict'
+import { once } from 'node:events'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
-import { delimiter, join } from 'node:path'
+import { join } from 'node:path'
 import test from 'node:test'
 import { cluster } from '../src/cluster.mjs'
 
@@ -12,7 +14,7 @@ const target = {
   name: 'checkout',
 }
 
-test('malformed operations fail before invoking the CLI', async () => {
+test('malformed operations fail before contacting the API', async () => {
   for (const [request, error] of [
     [{ op: 'delete', name: '--all' }, /resource name/],
     [{ op: 'get', kind: 'secrets,configmaps' }, /resource type/],
@@ -20,130 +22,266 @@ test('malformed operations fail before invoking the CLI', async () => {
     [{ op: 'runJob', jobName: '--help' }, /job name/],
     [{ op: 'revisions', namespace: '' }, /namespace/],
     [{ op: 'apply', yaml: ' ' }, /manifest/],
+    [{ op: 'apply', yaml: 'invalid' }, /apiVersion/],
+    [{ op: 'diff', yaml: 'kind: [bad' }, /Invalid YAML/],
   ])
     await assert.rejects(cluster({ ...target, ...request }), error)
 })
 
-test(
-  'kubectl receives one isolated context per request and manifest bytes over stdin',
-  {
-    skip:
-      process.platform === 'win32' &&
-      'Fake CLI executable uses a POSIX shebang',
+const deploymentPath = '/apis/apps/v1/namespaces/shop/deployments/checkout'
+const deployment = {
+  apiVersion: 'apps/v1',
+  kind: 'Deployment',
+  metadata: {
+    name: 'checkout',
+    namespace: 'shop',
+    uid: 'active',
+    resourceVersion: '17',
+    managedFields: [{ manager: 'deployment-controller' }],
   },
-  async (t) => {
-    const tmp = await mkdtemp(join(tmpdir(), 'keel cli '))
-    const path = process.env.PATH
-    const originalConfig = process.env.KUBECONFIG
-    t.after(async () => {
-      process.env.PATH = path
-      await rm(tmp, { recursive: true, force: true })
-    })
-    process.env.PATH = tmp + delimiter + path
-    await writeFile(
-      join(tmp, 'kubectl'),
-      `#!/usr/bin/env node
-const args = process.argv.slice(2)
-const [cmd, resource] = args
-let input = ''
-process.stdin.setEncoding('utf8')
-process.stdin.on('data', s => input += s)
-process.stdin.on('end', () => {
-  if (cmd === 'api-resources') {
-    console.log('pods po v1 true Pod\\nnodes v1 false Node\\npipelineruns pr tekton.dev/v1 true PipelineRun')
-  } else if (cmd === 'config') {
-    console.log('[{"name":"dev","context":{"user":"private","cluster":"lab"}}]')
-    process.stdout.write('dev')
-  } else if (resource === 'replicasets.apps') {
-    const sets = [1, 3, 2].map(n => ({metadata:{
-      ownerReferences:[{kind:'Deployment',name:'checkout',uid:n===3?'old':'active'}],
-      annotations:{'deployment.kubernetes.io/revision':String(n)}
-    }}))
-    console.log(JSON.stringify({items:sets}))
-  } else if (cmd === 'diff' && !input.includes('kind:')) {
-    console.error('invalid manifest')
-    process.exitCode = 1
-  } else {
-    const info = {args,input,config:process.env.KUBECONFIG}
-    console.log(JSON.stringify(cmd==='get' ? {items:[info]} : info))
-    if (cmd === 'diff') process.exitCode = 1
-  }
-})
-`,
-      { mode: 0o755 },
-    )
-    const config = [join(tmp, 'dev'), join(tmp, 'qa')].join(delimiter)
-    const request = (op, rest) => cluster({ ...target, config, op, ...rest })
-    assert.deepEqual(await request('contexts'), {
-      contexts: [{ name: 'dev', namespace: 'default', cluster: 'lab' }],
-      current: 'dev',
-    })
-    assert.deepEqual(await request('resources'), [
-      { kind: 'Pod', resource: 'pods', namespaced: true },
-      { kind: 'Node', resource: 'nodes', namespaced: false },
+  spec: { replicas: 1 },
+  status: { readyReplicas: 1 },
+}
+const manifest = JSON.stringify({ ...deployment, spec: { replicas: 2 } })
+const sets = [1, 3, 2].map((n) => ({
+  metadata: {
+    ownerReferences: [
+      { kind: 'Deployment', name: 'checkout', uid: n === 3 ? 'old' : 'active' },
+    ],
+    annotations: { 'deployment.kubernetes.io/revision': String(n) },
+  },
+  spec: {
+    template: {
+      metadata: { labels: { app: 'checkout', 'pod-template-hash': 'abc' } },
+      spec: { containers: [{ name: 'api', image: 'checkout:v' + n }] },
+    },
+  },
+}))
+
+function group(name, resources) {
+  return {
+    metadata: { name },
+    versions: [
       {
-        kind: 'PipelineRun',
-        resource: 'pipelineruns.tekton.dev',
-        namespaced: true,
+        version: 'v1',
+        resources: Object.entries(resources).map(([resource, kind]) => ({
+          resource,
+          responseKind: { kind },
+          verbs: ['list'],
+          scope: 'Namespaced',
+        })),
       },
-    ])
-    const [one, two] = await Promise.all([
-      request('list', { selector: 'job in (deploy,verify)' }),
-      request('list', {
-        namespace: '',
-        context: 'cluster two',
-        config: join(tmp, 'qa'),
-      }),
-    ])
-    assert.deepEqual(one[0].args, [
-      'get',
-      'deployments.apps',
-      '--selector=job in (deploy,verify)',
-      '-o',
-      'json',
-      '--context=cluster one',
-      '--namespace=shop',
-    ])
-    assert.equal(one[0].config, config)
-    assert.equal(two[0].config, join(tmp, 'qa'))
-    assert.deepEqual(two[0].args, [
-      'get',
-      'deployments.apps',
-      '--all-namespaces',
-      '-o',
-      'json',
-      '--context=cluster two',
-    ])
-    assert.equal(process.env.KUBECONFIG, originalConfig)
-    const sets = await request('revisions', { uid: 'active' })
-    assert.deepEqual(
-      sets.map(
-        (rs) => rs.metadata.annotations['deployment.kubernetes.io/revision'],
-      ),
-      ['2', '1'],
-    )
-    const yaml = 'kind: Deployment\nmetadata:\n  name: checkout\n'
-    for (const op of ['diff', 'apply']) {
-      const output = JSON.parse(await request(op, { yaml }))
-      assert.equal(output.input, yaml)
-      assert.deepEqual(output.args, [
-        op,
-        '-f',
-        '-',
-        '--context=cluster one',
-        '--namespace=shop',
-      ])
+    ],
+  }
+}
+async function setup(t) {
+  const dir = await mkdtemp(join(tmpdir(), 'keel-api-'))
+  const config = join(dir, 'config')
+  const writes = []
+  const server = createServer(async (req, res) => {
+    const { pathname, searchParams } = new URL(req.url, 'http://localhost')
+    const send = (value, status = 200) => {
+      res.writeHead(status, { 'content-type': 'application/json' })
+      res.end(JSON.stringify(value))
     }
-    await assert.rejects(
-      request('diff', { yaml: 'invalid' }),
-      /invalid manifest/,
-    )
-    const logs = JSON.parse(
-      await request('logs', { container: 'worker', previous: true }),
-    )
-    assert.ok(
-      logs.args.includes('--container=worker') &&
-        logs.args.includes('--previous'),
-    )
-  },
-)
+    if (req.method !== 'GET') {
+      let data = ''
+      for await (const chunk of req) data += chunk
+      const body = data ? JSON.parse(data) : undefined
+      writes.push({
+        method: req.method,
+        pathname,
+        query: Object.fromEntries(searchParams),
+        contentType: req.headers['content-type'],
+        body,
+      })
+      if (body?.metadata?.name === 'blocked')
+        return send({ message: 'Field manager conflict' }, 409)
+      return send(body || { status: 'Success' })
+    }
+    if (pathname === '/api')
+      return send({
+        items: [group('', { events: 'Event', configmaps: 'ConfigMap' })],
+      })
+    if (pathname === '/apis')
+      return send({
+        items: [
+          group('apps', {
+            deployments: 'Deployment',
+            replicasets: 'ReplicaSet',
+          }),
+          group('batch', { cronjobs: 'CronJob', jobs: 'Job' }),
+        ],
+      })
+    if (pathname === deploymentPath) return send(deployment)
+    if (pathname === '/apis/apps/v1/namespaces/shop/replicasets') {
+      if (!searchParams.get('continue'))
+        return send({
+          items: sets.slice(0, 2),
+          metadata: { continue: 'opaque+/=' },
+        })
+      if (searchParams.get('continue') === 'opaque+/=')
+        return send({ items: sets.slice(2) })
+    }
+    if (pathname === '/api/v1/namespaces/shop/events')
+      return send({
+        items: [
+          {
+            metadata: { creationTimestamp: '2026-01-01T00:00:00Z' },
+            reason: 'ScalingReplicaSet',
+            type: 'Normal',
+            message: 'Scaled',
+          },
+        ],
+      })
+    if (pathname === '/apis/batch/v1/namespaces/shop/cronjobs/backup')
+      return send({
+        kind: 'CronJob',
+        apiVersion: 'batch/v1',
+        metadata: { name: 'backup', uid: 'cron' },
+        spec: {
+          jobTemplate: {
+            metadata: { labels: { app: 'db' } },
+            spec: { template: { spec: { restartPolicy: 'Never' } } },
+          },
+        },
+      })
+    return send({ message: 'Missing object' }, 404)
+  })
+  t.after(async () => {
+    server.close()
+    server.closeAllConnections()
+    await rm(dir, { recursive: true, force: true })
+  })
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  await writeFile(
+    config,
+    JSON.stringify({
+      apiVersion: 'v1',
+      kind: 'Config',
+      'current-context': target.context,
+      contexts: [
+        {
+          name: target.context,
+          context: { cluster: 'shop', user: 'viewer', namespace: 'shop' },
+        },
+      ],
+      users: [{ name: 'viewer', user: {} }],
+      clusters: [
+        {
+          name: 'shop',
+          cluster: { server: 'http://127.0.0.1:' + server.address().port },
+        },
+      ],
+    }),
+  )
+  return {
+    writes,
+    request: (op, rest = {}) => cluster({ ...target, config, op, ...rest }),
+  }
+}
+
+test('dry run and apply send identical desired state, ignoring API bookkeeping and status', async (t) => {
+  const { writes, request } = await setup(t)
+  assert.equal(await request('diff', { yaml: JSON.stringify(deployment) }), '')
+  const diff = await request('diff', { yaml: manifest })
+  assert.match(diff, /-\s+replicas: 1/)
+  assert.match(diff, /\+\s+replicas: 2/)
+  assert.doesNotMatch(diff, /managedFields|readyReplicas|resourceVersion/)
+  await request('apply', { yaml: manifest })
+  assert.equal(writes[1].method, 'PATCH')
+  assert.equal(writes[1].pathname, deploymentPath)
+  assert.equal(writes[1].contentType, 'application/apply-patch+yaml')
+  assert.deepEqual(writes[1].query, { fieldManager: 'keel', dryRun: 'All' })
+  assert.deepEqual(writes[2].query, { fieldManager: 'keel' })
+  assert.deepEqual(writes[1].body, writes[2].body)
+  assert.deepEqual(writes[2].body, {
+    apiVersion: 'apps/v1',
+    kind: 'Deployment',
+    metadata: { name: 'checkout', namespace: 'shop' },
+    spec: { replicas: 2 },
+  })
+})
+
+test('manifests respect scope, use context defaults and report partial writes', async (t) => {
+  const { writes, request } = await setup(t)
+  const config =
+    'apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: settings\n'
+  const yaml = config + '---\n' + config.replace('settings', 'blocked')
+  await assert.rejects(
+    request('apply', { yaml: yaml + '  namespace: prod\n', name: '' }),
+    /namespace/,
+  )
+  assert.equal(writes.length, 0)
+  const diff = await request('diff', { yaml: config, namespace: '', name: '' })
+  assert.match(diff, /\+\s+kind: ConfigMap/)
+  assert.equal(
+    writes[0].pathname,
+    '/api/v1/namespaces/shop/configmaps/settings',
+  )
+  await assert.rejects(
+    request('apply', { yaml, name: '' }),
+    /settings applied[\s\S]*blocked[\s\S]*Field manager conflict/,
+  )
+})
+
+test('rollbacks use retained revisions from the current owner and replace the whole template', async (t) => {
+  const { writes, request } = await setup(t)
+  const rows = await request('revisions')
+  assert.deepEqual(
+    rows.map(
+      (r) => r.metadata.annotations['deployment.kubernetes.io/revision'],
+    ),
+    ['2', '1'],
+  )
+  await assert.rejects(
+    request('rollback', { revision: '3' }),
+    /no longer available/,
+  )
+  await request('rollback', { revision: '1' })
+  assert.equal(writes.length, 1)
+  const [{ pathname, contentType, body }] = writes
+  assert.equal(pathname, deploymentPath)
+  assert.equal(contentType, 'application/json-patch+json')
+  assert.deepEqual(body[0], {
+    op: 'test',
+    path: '/metadata/resourceVersion',
+    value: '17',
+  })
+  assert.equal(body[1].op, 'replace')
+  assert.equal(body[1].path, '/spec/template')
+  assert.deepEqual(body[1].value.metadata.labels, { app: 'checkout' })
+  assert.equal(body[1].value.spec.containers[0].image, 'checkout:v1')
+})
+
+test('describe combines object state and events, mutations use the correct resource endpoints', async (t) => {
+  const { writes, request } = await setup(t)
+  const summary = await request('describe')
+  assert.match(summary, /Name:\s+checkout/)
+  assert.match(summary, /readyReplicas: 1/)
+  assert.match(summary, /ScalingReplicaSet/)
+  await request('runJob', {
+    kind: 'cronjobs.batch',
+    name: 'backup',
+    jobName: 'backup-manual',
+  })
+  await request('restart')
+  await request('delete')
+  const [job, restart, del] = writes
+  assert.equal(job.method, 'POST')
+  assert.equal(job.pathname, '/apis/batch/v1/namespaces/shop/jobs')
+  assert.equal(job.body.metadata.name, 'backup-manual')
+  assert.equal(job.body.metadata.ownerReferences[0].uid, 'cron')
+  assert.equal(job.body.metadata.labels.app, 'db')
+  assert.equal(job.body.spec.template.spec.restartPolicy, 'Never')
+  assert.equal(restart.pathname, deploymentPath)
+  assert.equal(restart.contentType, 'application/merge-patch+json')
+  assert.ok(
+    restart.body.spec.template.metadata.annotations[
+      'kubectl.kubernetes.io/restartedAt'
+    ],
+  )
+  assert.equal(del.pathname, deploymentPath)
+  assert.equal(del.method, 'DELETE')
+})

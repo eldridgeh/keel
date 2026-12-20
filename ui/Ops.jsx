@@ -1,3 +1,6 @@
+import { Terminal as XTerm } from '@xterm/xterm'
+import { FitAddon } from '@xterm/addon-fit'
+import '@xterm/xterm/css/xterm.css'
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import {
   ArrowLeft,
@@ -17,8 +20,8 @@ const style = `
 .keelops>*{flex-shrink:0}
 .keelops .row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
 .keelops .opfield{display:flex;min-width:0;flex:1 1 140px;flex-direction:column;gap:6px;color:var(--mut);font-size:12px}
-.keelops :is(input,select,textarea){width:100%;padding:9px 10px;color:var(--fg);border-radius:7px;background:var(--bg);border:1px solid var(--line);min-width:0;font-size:13px}
-.keelops :is(pre,textarea){font:12px/1.6 ui-monospace,Menlo,monospace;white-space:pre-wrap;overflow-wrap:anywhere}
+.keelops :is(input,select,textarea:not(.xterm-helper-textarea)){width:100%;padding:9px 10px;color:var(--fg);border-radius:7px;background:var(--bg);border:1px solid var(--line);min-width:0;font-size:13px}
+.keelops :is(pre,textarea:not(.xterm-helper-textarea)){font:12px/1.6 ui-monospace,Menlo,monospace;white-space:pre-wrap;overflow-wrap:anywhere}
 .keelops pre{margin:0}
 .keelops .opsection{display:grid;gap:13px;min-width:0;animation:opshow .17s ease-out}
 .keelops .opitem{background:var(--bg);border:1px solid var(--line);padding:12px;border-radius:8px;overflow-wrap:anywhere;text-align:left}
@@ -28,6 +31,9 @@ const style = `
 .keelops .active{background:var(--sel);color:var(--blue)}
 .keelops button svg{width:15px;height:15px}
 .keelops .danger{color:var(--red)}
+.keelops .termframe{position:relative;height:clamp(160px,27dvh,245px);min-width:0;border-radius:8px;overflow:hidden;background:#0d1219}
+.keelops .terminal-root{position:absolute;inset:8px}
+.keelops .termstatus{pointer-events:none;position:absolute;inset:auto 8px 8px;display:block;padding:6px 8px;background:#1d2733;color:#becde0;border-radius:5px;font-size:12px}
 .keelops .opsbusy{position:absolute;top:0;right:0;padding:5px;background:var(--panel);border-radius:5px;pointer-events:none;color:var(--blue)}
 @keyframes opshow{from{opacity:.6;transform:translateY(3px)}to{opacity:1;transform:none}}
 @media(prefers-reduced-motion:reduce){.keelops .opsection{animation:none}}
@@ -80,7 +86,164 @@ function splitCommand(value) {
   if (start) parts.push(part)
   return parts
 }
-function Exec({ obj, run, busy, request }) {
+function Shell({ pod, request, notify, onActive }) {
+  const [shell, select] = useState('sh')
+  const [state, change] = useState('idle')
+  const host = useRef(null)
+  const running = useRef(null)
+  const active = ['opening', 'live'].includes(state)
+  useLayoutEffect(() => () => running.current?.dispose(), [])
+  const start = async () => {
+    if (running.current) return
+    const terminal = new XTerm({
+      fontFamily: 'ui-monospace, Menlo, Consolas, monospace',
+      fontSize: 13,
+      cursorBlink: !matchMedia('(prefers-reduced-motion:reduce)').matches,
+      scrollback: 3000,
+      theme: {
+        background: '#0d1219',
+        foreground: '#e3ebf4',
+        cursor: '#89c0ff',
+        selectionBackground: '#345475',
+      },
+    })
+    const fit = new FitAddon()
+    terminal.loadAddon(fit)
+    host.current.replaceChildren()
+    terminal.open(host.current)
+    const observer = new ResizeObserver(() => fit.fit())
+    observer.observe(host.current)
+    let key = '',
+      timer,
+      input = '',
+      sending = false,
+      disposed = false
+    const disconnect = () => {
+      if (key) request('closeShell', { key }).catch(() => {})
+    }
+    function dispose() {
+      if (disposed) return
+      disposed = true
+      running.current = null
+      clearTimeout(timer)
+      observer.disconnect()
+      terminal.dispose()
+      disconnect()
+    }
+    function finish(error = '') {
+      if (disposed) return
+      dispose()
+      change('ended')
+      onActive(false)
+      if (error) notify(error, true)
+    }
+    running.current = { dispose, finish }
+    change('opening')
+    onActive(true)
+    const size = () => ({ cols: terminal.cols, rows: terminal.rows })
+    async function exchange() {
+      if (disposed || !key || sending) return
+      clearTimeout(timer)
+      sending = true
+      try {
+        const chunk = input.slice(0, 4096)
+        input = input.slice(chunk.length)
+        const result = await request('exchange', {
+          key,
+          input: chunk,
+          ...size(),
+        })
+        if (disposed) return
+        if (result.text) terminal.write(result.text)
+        if (result.closed) {
+          key = ''
+          // Keep the final screen available to copy until reconnect or close.
+          terminal.options.disableStdin = true
+          change('ended')
+          onActive(false)
+          if (result.error) notify(result.error, true)
+          return
+        }
+        timer = setTimeout(
+          exchange,
+          input ? 0 : result.text || chunk ? 30 : 135,
+        )
+      } catch (e) {
+        finish(e.message)
+      } finally {
+        sending = false
+      }
+    }
+    try {
+      fit.fit()
+      const session = await request('shell', { ...pod, shell, ...size() })
+      key = session.key
+      if (disposed) return disconnect()
+      terminal.onData((data) => {
+        input += data
+        exchange()
+      })
+      terminal.onResize(exchange)
+      terminal.focus()
+      change('live')
+      exchange()
+    } catch (e) {
+      finish(e.message)
+    }
+  }
+  return (
+    <div className="opsection">
+      <div className="row">
+        <Field title="Shell">
+          <select
+            disabled={active}
+            value={shell}
+            onChange={(e) => select(e.target.value)}
+          >
+            {['sh', 'bash', 'ash', 'zsh'].map((s) => (
+              <option key={s}>{s}</option>
+            ))}
+          </select>
+        </Field>
+        <button
+          style={{ alignSelf: 'end' }}
+          className={active ? '' : 'primary'}
+          disabled={!pod.container}
+          onClick={() => {
+            if (active) running.current?.finish()
+            else {
+              running.current?.dispose()
+              start()
+            }
+          }}
+        >
+          {active ? <Square /> : <Terminal />}
+          {state === 'opening'
+            ? 'Cancel'
+            : active
+              ? 'Disconnect'
+              : state === 'ended'
+                ? 'Reconnect'
+                : 'Connect'}
+        </button>
+      </div>
+      <div className="termframe">
+        <div className="terminal-root" ref={host} />
+        {state !== 'live' && (
+          <span role="status" className="termstatus">
+            {state === 'idle'
+              ? 'Connect to open a shell in this container.'
+              : state === 'opening'
+                ? 'Opening shell…'
+                : 'Disconnected'}
+          </span>
+        )}
+      </div>
+    </div>
+  )
+}
+
+function Exec({ obj, run, busy, request, notify }) {
   const spec = obj?.spec || {}
   const containers = [
     ...(spec.containers || []),
@@ -90,27 +253,18 @@ function Exec({ obj, run, busy, request }) {
   const [container, pick] = useState(containers[0]?.name || '')
   const [cmd, edit] = useState('id')
   const [output, show] = useState('Output appears here.')
-  const [shell, select] = useState('sh')
-  const [spaces, setSpaces] = useState([])
-  const [workspace, setWorkspace] = useState('')
+  const [active, onActive] = useState(false)
   const [mode, toggle] = useState('run')
   const pod = {
     name: obj.metadata.name,
     namespace: obj.metadata.namespace,
     container,
   }
-  const workspaces = () =>
-    run(async () => {
-      const rows = await request('workspaces')
-      setSpaces(rows)
-      setWorkspace(rows[0]?.id || '')
-      toggle('terminal')
-    })
   return (
     <>
       <div className="row">
         <button
-          disabled={busy}
+          disabled={busy || active}
           className={mode === 'run' ? 'active' : ''}
           onClick={() => toggle('run')}
         >
@@ -119,14 +273,18 @@ function Exec({ obj, run, busy, request }) {
         <button
           disabled={busy}
           className={mode === 'terminal' ? 'active' : ''}
-          onClick={workspaces}
+          onClick={() => toggle('terminal')}
         >
           <Terminal />
           Interactive shell
         </button>
       </div>
       <Field title="Container">
-        <select value={container} onChange={(e) => pick(e.target.value)}>
+        <select
+          disabled={busy || active}
+          value={container}
+          onChange={(e) => pick(e.target.value)}
+        >
           {containers.map((c) => (
             <option key={c.name}>{c.name}</option>
           ))}
@@ -168,46 +326,7 @@ function Exec({ obj, run, busy, request }) {
           </pre>
         </form>
       ) : (
-        <div className="opsection">
-          <div className="row">
-            <Field title="Local Orca workspace">
-              <select
-                value={workspace}
-                onChange={(e) => setWorkspace(e.target.value)}
-              >
-                {!spaces.length && (
-                  <option value="">No local workspaces</option>
-                )}
-                {spaces.map((s) => (
-                  <option key={s.id} value={s.id}>
-                    {s.name}
-                  </option>
-                ))}
-              </select>
-            </Field>
-            <Field title="Shell">
-              <select value={shell} onChange={(e) => select(e.target.value)}>
-                {['sh', 'bash', 'ash', 'zsh'].map((s) => (
-                  <option key={s}>{s}</option>
-                ))}
-              </select>
-            </Field>
-          </div>
-          <button
-            style={{ justifySelf: 'start' }}
-            className="primary"
-            disabled={busy || !workspace || !container}
-            onClick={() =>
-              run(
-                () => request('shell', { ...pod, workspace, shell }),
-                'Terminal opened in the selected workspace.',
-              )
-            }
-          >
-            <Terminal />
-            Open terminal
-          </button>
-        </div>
+        <Shell {...{ request, notify, pod, onActive }} />
       )}
     </>
   )
@@ -227,10 +346,18 @@ function Forward({ obj, scope, run, busy, request, notify }) {
   useEffect(() => {
     let valid = true,
       timer
+    const errors = new Map()
     async function poll() {
       try {
         const items = await request('forwards')
-        if (valid) set(items)
+        if (valid) {
+          set(items)
+          for (const item of items) {
+            if (item.error && errors.get(item.key) !== item.error)
+              notify('Port ' + item.local + ' · ' + item.error, true)
+            errors.set(item.key, item.error)
+          }
+        }
       } catch (e) {
         if (valid) notify(e.message, true)
         return
@@ -308,7 +435,7 @@ function Forward({ obj, scope, run, busy, request, notify }) {
       {rows.map((r) => (
         <div className="row opitem" key={r.key}>
           <div className="grow">
-            <pre>
+            <pre className={r.error ? 'danger' : ''} title={r.error}>
               127.0.0.1:{r.local} → {r.target}:{r.remote}
             </pre>
             <small>
@@ -471,7 +598,7 @@ function Helm({ run, busy, request, scope, refresh, scroll }) {
               {loaded
                 ? 'No ' + (repos ? 'repositories' : 'releases') + ' found.'
                 : busy
-                  ? 'Loading…'
+                  ? 'Loading Helm… First use downloads and verifies Helm from get.helm.sh.'
                   : 'Use refresh to retry.'}
             </small>
           )}

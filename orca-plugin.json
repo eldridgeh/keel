@@ -15,7 +15,7 @@
     "orca": ">=1.4.315"
   },
   "pluginApi": 1,
-  "main": "main.mjs",
+  "main": "runtime/worker.mjs",
   "contributes": {
     "panels": [
       {
@@ -37,8 +37,11 @@
     "mcpServers": [
       {
         "name": "keel-kubernetes",
-        "command": "npx",
-        "args": ["-y", "kubernetes-mcp-server@0.2.0"]
+        "command": "sh",
+        "args": [
+          "-c",
+          "{ IFS= read -r node && IFS= read -r entry; } < \"$HOME/.config/keel/runtime\" || exit 1; ELECTRON_RUN_AS_NODE=1 exec \"$node\" \"$entry\""
+        ]
       }
     ]
   },
@@ -48,9 +51,6 @@
     },
     {
       "kind": "workspace:read"
-    },
-    {
-      "kind": "terminal:send"
     },
     {
       "kind": "agent:launch"

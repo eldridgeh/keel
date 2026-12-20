@@ -17,7 +17,7 @@ export async function run(a) {
         .id
     a = { op: 'finish', id }
   }
-  let r = await request(a)
+  let r = await request(data.length > 10000 ? a : JSON.parse(data))
   if (typeof r?.packed !== 'string') return r
   let result = r.packed
   while (r.more) {

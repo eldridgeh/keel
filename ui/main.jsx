@@ -329,6 +329,7 @@ function App() {
     const save = () =>
       run({
         op: 'save',
+        uid: obj?.metadata.uid || '',
         config,
         context,
         namespace,
@@ -338,7 +339,7 @@ function App() {
         theme,
       }).catch((e) => notify(e, true))
     saving.current = saving.current.then(save)
-  }, [list.key, key, name, ns, theme, connected, list.error])
+  }, [list.key, key, name, ns, theme, connected, list.error, targetKey])
   function travel(changes, remember = true) {
     if (remember) {
       history.current.push({

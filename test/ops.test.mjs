@@ -1,139 +1,210 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { join, delimiter } from 'node:path'
+import { mkdtemp, writeFile, rm } from 'node:fs/promises'
+import { join } from 'node:path'
 import { tmpdir } from 'node:os'
+import { createServer } from 'node:http'
+import { connect } from 'node:net'
+import { once } from 'node:events'
+import { setTimeout as delay } from 'node:timers/promises'
+import { WebSocketServer } from 'ws'
 import { ops, cleanup } from '../src/ops.mjs'
 
-const target = {
-  context: 'east',
-  namespace: 'shop',
-  kind: 'Pod',
-  name: 'web-abc',
-  container: 'app',
-}
-test(
-  'operations preserve the selected target and stop only the requested listener',
-  { skip: process.platform === 'win32' },
-  async (t) => {
-    const dir = mkdtempSync(join(tmpdir(), 'keel-ops-'))
-    const path = process.env.PATH
-    t.after(() => {
-      cleanup()
-      process.env.PATH = path
-      rmSync(dir, { recursive: true, force: true })
-    })
-    process.env.PATH = dir + delimiter + path
-    const config = join(dir, 'kube config')
-    const record = join(dir, 'helm-input')
-    writeFileSync(
-      join(dir, 'helm'),
-      `#!/usr/bin/env node
- const fs=require('node:fs')
- fs.writeFileSync(${JSON.stringify(record)},JSON.stringify([process.argv.slice(2),fs.readFileSync(0,'utf8'),process.env.KUBECONFIG]))
- `,
-      { mode: 0o755 },
-    )
-    writeFileSync(
-      join(dir, 'kubectl'),
-      `#!/usr/bin/env node
- const args=process.argv.slice(2)
- if(args.includes("port-forward")){
-  if(!args.includes("--address=127.0.0.1")||!args.includes("pod/web-abc")||!args.includes(":8080")) process.exit(1)
-  console.log("Forwarding from 127.0.0.1:42007 -> 8080")
-  setInterval(()=>{}, 5000)
- } else console.log(JSON.stringify(args))
- `,
-      { mode: 0o755 },
-    )
-    const argv = ['printf', '$(echo SHOULD_STAY_LITERAL)', 'a b']
-    const result = await ops({ ...target, op: 'ops.exec', argv })
-    assert.deepEqual(JSON.parse(result), [
-      '--context',
-      'east',
-      '--namespace',
-      'shop',
-      'exec',
-      'web-abc',
-      '-c',
-      'app',
-      '--',
-      ...argv,
-    ])
-    const values = 'replicaCount: 3\n'
-    await ops({
-      ...target,
-      config,
-      op: 'ops.upgrade',
-      release: 'sample',
-      chart: 'example/app',
-      values,
-    })
-    assert.deepEqual(JSON.parse(readFileSync(record, 'utf8')), [
-      [
-        'upgrade',
-        'sample',
-        'example/app',
-        '--kube-context',
-        'east',
-        '-n',
-        'shop',
-        '-f',
-        '-',
+async function fake(t) {
+  const dir = await mkdtemp(join(tmpdir(), 'keel-ops-'))
+  const config = join(dir, 'kube config')
+  const requests = []
+  const server = createServer((req, res) => {
+    const url = new URL(req.url, 'http://localhost')
+    requests.push(url)
+    res.setHeader('content-type', 'application/json')
+    if (url.pathname.endsWith('/services/web')) {
+      res.end(
+        JSON.stringify({
+          spec: {
+            selector: { app: 'web' },
+            ports: [{ port: 80, protocol: 'TCP', targetPort: 'http' }],
+          },
+        }),
+      )
+    } else if (url.pathname.endsWith('/pods')) {
+      res.end(
+        JSON.stringify({
+          items: [
+            { metadata: { name: 'not-ready' }, status: { conditions: [] } },
+            {
+              metadata: { name: 'web-abc' },
+              status: { conditions: [{ type: 'Ready', status: 'True' }] },
+              spec: {
+                containers: [
+                  {
+                    name: 'app',
+                    ports: [
+                      { name: 'http', containerPort: 8080, protocol: 'TCP' },
+                    ],
+                  },
+                ],
+              },
+            },
+          ],
+        }),
+      )
+    } else {
+      res.statusCode = 404
+      res.end('{}')
+    }
+  })
+  const ws = new WebSocketServer({ server })
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  t.after(async () => {
+    cleanup()
+    for (const socket of ws.clients) socket.terminate()
+    ws.close()
+    server.close()
+    await rm(dir, { recursive: true, force: true })
+  })
+  await writeFile(
+    config,
+    JSON.stringify({
+      apiVersion: 'v1',
+      kind: 'Config',
+      clusters: [
+        {
+          name: 'cluster',
+          cluster: { server: 'http://127.0.0.1:' + server.address().port },
+        },
       ],
-      values,
-      config,
-    ])
+      users: [{ name: 'developer', user: { token: 'fixture-token' } }],
+      contexts: [
+        { name: 'east', context: { cluster: 'cluster', user: 'developer' } },
+      ],
+      'current-context': 'other',
+    }),
+  )
+  const target = {
+    config,
+    context: 'east',
+    namespace: 'shop',
+    kind: 'Pod',
+    name: 'web-abc',
+    container: 'app',
+  }
+  return {
+    ws,
+    requests,
+    call: (op, args = {}) => ops({ ...target, ...args, op: 'ops.' + op }),
+  }
+}
+
+function frame(channel, data) {
+  return Buffer.concat([Buffer.from([channel]), Buffer.from(data)])
+}
+
+test(
+  'SDK exec preserves argv, streams stdout and stderr, and reports exit failures',
+  { timeout: 6000 },
+  async (t) => {
+    const { ws, call } = await fake(t)
+    const argv = ['printf', '$(literal)', 'a b']
+    let request
+    ws.on('connection', (socket, req) => {
+      request = req
+      socket.send(frame(1, 'hello '))
+      socket.send(frame(2, 'world'))
+      const status = req.url.includes('false-command')
+        ? { status: 'Failure', message: 'exit code 7' }
+        : { status: 'Success' }
+      socket.send(frame(3, JSON.stringify(status)))
+    })
+    assert.equal(await call('exec', { argv }), 'hello world')
+    const url = new URL(request.url, 'http://localhost')
+    assert.equal(url.pathname, '/api/v1/namespaces/shop/pods/web-abc/exec')
+    assert.deepEqual(url.searchParams.getAll('command'), argv)
+    assert.equal(url.searchParams.get('container'), 'app')
+    assert.equal(url.searchParams.get('tty'), 'false')
+    assert.equal(request.headers.authorization, 'Bearer fixture-token')
     await assert.rejects(
-      ops({ ...target, op: 'ops.forward', remote: 'invalid' }),
-      /number/,
+      call('exec', { argv: ['false-command'] }),
+      /exit code 7\nhello world/,
     )
-    assert.equal(
-      await ops({ ...target, op: 'ops.forward', remote: 8080 }),
-      '42007',
-    )
-    const [forward] = await ops({ op: 'ops.forwards' })
-    assert.equal(forward.local, '42007')
-    await ops({ op: 'ops.stop', key: forward.key })
-    for (let i = 0; i < 50 && (await ops({ op: 'ops.forwards' })).length; i++)
-      await new Promise((resolve) => setTimeout(resolve, 20))
-    assert.deepEqual(await ops({ op: 'ops.forwards' }), [])
+    await assert.rejects(call('exec', { argv: [] }), /command/)
   },
 )
 
 test(
-  'interactive shells use local terminal workspaces and quote context names',
-  { skip: process.platform === 'win32' },
-  async () => {
-    const calls = []
-    const orca = {
-      host: {
-        call: async (name, a) => {
-          if (name === 'workspace.list')
-            return {
-              workspaces: [
-                { id: 'local', name: 'work', hostId: 'local' },
-                { id: 'remote', name: 'other', hostId: 'ssh:other' },
-              ],
-            }
-          calls.push({ name, a })
-          return { terminalId: 'one' }
-        },
-      },
+  'interactive shell exchanges UTF-8 terminal data, resize and clean disconnect',
+  { timeout: 6000 },
+  async (t) => {
+    const { call, ws } = await fake(t)
+    const sizes = []
+    ws.on('connection', (socket) => {
+      const prompt = Buffer.from('λ ')
+      socket.send(frame(1, prompt.subarray(0, 1)))
+      socket.send(frame(1, prompt.subarray(1)))
+      socket.on('message', (data) => {
+        if (data[0] === 4) sizes.push(JSON.parse(data.subarray(1).toString()))
+        if (data[0] === 0) socket.send(frame(1, data.subarray(1)))
+      })
+    })
+    const { key } = await call('shell', { shell: 'sh', cols: 84, rows: 26 })
+    let text = (
+      await call('exchange', { key, input: 'id\r', cols: 90, rows: 30 })
+    ).text
+    for (let i = 0; i < 100 && !text.endsWith('id\r'); i++) {
+      await delay(10)
+      text += (await call('exchange', { key })).text
     }
-    const req = {
-      ...target,
-      config: '/tmp/kube config',
-      op: 'ops.shell',
-      workspace: 'local',
-      shell: 'sh',
-      context: 'my cluster',
-    }
-    await ops(req, orca)
-    assert.equal(calls[0].name, 'terminal.create')
-    assert.match(calls[0].a.command, /'--context' 'my cluster'/)
-    await assert.rejects(ops({ ...req, workspace: 'remote' }, orca), /local/)
-    await assert.rejects(ops({ ...req, context: "' ; hello" }, orca), /quoted/)
-    assert.equal(calls.length, 1)
+    assert.equal(text, 'λ id\r')
+    assert.deepEqual(sizes, [
+      { width: 84, height: 26 },
+      { width: 90, height: 30 },
+    ])
+    const closed = once([...ws.clients][0], 'close')
+    await call('closeShell', { key })
+    await closed
+    await assert.rejects(call('exchange', { key }), /disconnected/)
+  },
+)
+
+test(
+  'loopback service forward resolves a named TCP port and stops only the chosen listener',
+  { timeout: 6000 },
+  async (t) => {
+    const { ws, call, requests } = await fake(t)
+    let destination
+    ws.on('connection', (socket, req) => {
+      destination = req.url
+      socket.send(frame(0, [0x90, 0x1f]))
+      socket.on('message', (chunk) => socket.send(chunk))
+    })
+    await assert.rejects(call('forward', { remote: 'invalid' }), /number/)
+    const local = await call('forward', {
+      name: 'web',
+      kind: 'Service',
+      remote: 80,
+    })
+    assert.equal(requests[1].searchParams.get('labelSelector'), 'app=web')
+    const other = await call('forward', { remote: 9090 })
+    const socket = connect(local, '127.0.0.1')
+    t.after(() => socket.destroy())
+    socket.write('echo')
+    const [reply] = await once(socket, 'data')
+    assert.equal(reply.toString(), 'echo')
+    assert.equal(
+      destination,
+      '/api/v1/namespaces/shop/pods/web-abc/portforward?ports=8080',
+    )
+    const [entry] = await call('forwards')
+    assert.equal(entry.local, local)
+    const closed = once(socket, 'close')
+    await call('stop', { key: entry.key })
+    await closed
+    assert.deepEqual(
+      (await call('forwards')).map((r) => r.local),
+      [other],
+    )
+    cleanup()
+    assert.deepEqual(await call('forwards'), [])
   },
 )

@@ -297,8 +297,8 @@ function Agents({ call, scope, obj, pods, evidence, submit, busy, notify }) {
         {dest.startsWith('b')
           ? 'A one-time run replies in bot chat.'
           : 'A new workspace terminal starts the agent.'}{' '}
-        Review sensitive data before sending. MCP uses the agent host’s
-        kubeconfig.
+        Review sensitive data before sending. Keel MCP uses the kubeconfig
+        selected on this host.
       </small>
       <div className="row">
         {(options?.botError || options?.workspaceError) && (
@@ -563,9 +563,9 @@ export default function Dialogs(props) {
                   />
                 </label>
                 <small>
-                  Leave blank for kubectl’s default. Separate paths with a colon
-                  on macOS and Linux, or a semicolon on Windows. Credential
-                  helpers run on this host.
+                  Leave blank for ~/.kube/config. Separate paths with a colon on
+                  macOS and Linux, or a semicolon on Windows. Credential helpers
+                  run on this host.
                 </small>
               </>
             )}

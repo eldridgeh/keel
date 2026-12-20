@@ -1,3 +1,4 @@
+import { cleanupHelm } from './src/helm.mjs'
 import { importConfig } from './src/import.mjs'
 import { randomUUID } from 'node:crypto'
 import { cluster, closeStreams } from './src/cluster.mjs'
@@ -5,18 +6,19 @@ import { ops, cleanup } from './src/ops.mjs'
 import { targets, send } from './src/agents.mjs'
 
 const key = 'navigation'
-async function route(a, orca) {
+async function route(a, orca, remember) {
   switch (a.op) {
     case 'importConfig':
       return importConfig(a.text)
     case 'settings':
       return (await orca.host.call('storage.get', { key }))?.value ?? {}
     case 'save': {
-      const { config, context, namespace, kind, name, ns, theme } = a
+      const { config, context, namespace, kind, name, ns, theme, uid } = a
       await orca.host.call('storage.set', {
         key,
-        value: { config, context, namespace, kind, name, ns, theme },
+        value: { config, context, namespace, kind, name, ns, theme, uid },
       })
+      if (remember) await remember(a)
       await orca.host
         .call('statusBar.update', {
           id: 'cluster',
@@ -61,7 +63,7 @@ function page(data) {
   }
 }
 
-export default function activate(orca) {
+export default function activate(orca, remember) {
   orca.panels.handle('keel.request', async (input) => {
     try {
       if (input.op === 'more') return page(take(input.id, 'out'))
@@ -70,7 +72,7 @@ export default function activate(orca) {
         return { id: keep(data, 'in') }
       }
       const a = input.op === 'finish' ? JSON.parse(take(input.id, 'in')) : input
-      return page(JSON.stringify((await route(a, orca)) ?? null))
+      return page(JSON.stringify((await route(a, orca, remember)) ?? null))
     } catch (e) {
       return { failure: String(e?.message || e).slice(0, 8000) }
     }
@@ -80,5 +82,6 @@ export function deactivate() {
   for (const { timer } of pending.values()) clearTimeout(timer)
   pending.clear()
   closeStreams()
+  cleanupHelm()
   cleanup()
 }

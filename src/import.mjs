@@ -20,7 +20,7 @@ export async function importConfig(text) {
   } catch {
     await unlink(config)
     throw Error(
-      'Cannot load this kubeconfig. Check kubectl and include at least one context.',
+      'Cannot load this kubeconfig. Check the format and include at least one context.',
     )
   }
 }

@@ -1,10 +1,20 @@
 import childProcess from 'node:child_process'
 import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 
 function cliPaths() {
   const command = process.platform === 'linux' ? 'orca-ide' : 'orca'
-  const paths = [command, join(homedir(), '.local', 'bin', command)]
+  const runtime = dirname(process.execPath)
+  const paths = [
+    join(runtime, '..', 'bin', command),
+    // The server bundle stores Node inside runtimes/node-<build>/bin/.
+    ...(runtime.includes('runtimes/node-')
+      ? [join(runtime, '..', '..', '..', 'bin', command)]
+      : []),
+    join(runtime, '..', 'Resources', 'bin', command),
+    command,
+    join(homedir(), '.local', 'bin', command),
+  ]
   if (process.platform !== 'win32') paths.push('/usr/local/bin/' + command)
   if (process.platform === 'darwin')
     paths.push(
@@ -45,7 +55,9 @@ async function cli(args) {
       )
     }
   }
-  throw Error('Install the Orca CLI on this host to use local bots.')
+  throw Error(
+    'Orca’s bot CLI is unavailable on this host. Workspace agents are still available.',
+  )
 }
 
 function nonempty(value) {
