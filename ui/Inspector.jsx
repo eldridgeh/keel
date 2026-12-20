@@ -1,3 +1,4 @@
+import { useViewVisible } from './visibility.js'
 import Wave from './Wave.jsx'
 import {
   Permit,
@@ -130,6 +131,8 @@ function Action({
 
 // One pending request per view. Changing selection invalidates an older reply.
 function useRead(fetch, key, notify, interval = 0, blocked = '') {
+  const visible = useViewVisible()
+  const paused = !!interval && !visible
   const fn = useRef(fetch)
   fn.current = fetch
   const warn = useRef(notify)
@@ -138,7 +141,7 @@ function useRead(fetch, key, notify, interval = 0, blocked = '') {
   const [state, setState] = useState({})
   const [pending, setPending] = useState(false)
   useEffect(() => {
-    if (blocked) {
+    if (blocked || paused) {
       setPending(false)
       return
     }
@@ -177,7 +180,7 @@ function useRead(fetch, key, notify, interval = 0, blocked = '') {
       stopped = true
       clearTimeout(timer)
     }
-  }, [key, nonce, interval, blocked])
+  }, [key, nonce, interval, blocked, paused])
   return {
     ...(state.key === key ? state : {}),
     pending,

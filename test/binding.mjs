@@ -13,6 +13,7 @@ const home = await mkdtemp(join(tmpdir(), 'keel-panel-'))
 process.env.HOME = process.env.USERPROFILE = home
 const config = join(home, 'config')
 const requests = []
+const watches = new Set()
 const reviews = '/apis/authorization.k8s.io/v1/selfsubjectaccessreviews'
 const observation = (r) =>
   r.method === 'GET' || (r.method === 'POST' && r.path === reviews)
@@ -64,6 +65,8 @@ const servers = ['red', 'blue'].map((name) =>
     }[url.pathname]
     res.setHeader('Content-Type', 'application/json')
     if (url.searchParams.has('watch')) {
+      watches.add(res)
+      res.once('close', () => watches.delete(res))
       res.write('\n')
       return
     }
@@ -135,6 +138,21 @@ try {
   await page.getByLabel('Desired replicas').fill('4')
   const stale = { ...stored }
   assert.ok(stale.binding)
+  const before = watches.size
+  const abort = new AbortController()
+  const read = worker(
+    { ...stale, op: 'watch', session: 'disposed', resourceVersion: '1' },
+    { signal: abort.signal },
+  )
+  const waitForWatches = async (count) => {
+    for (let i = 0; i < 100 && watches.size !== count; i++)
+      await new Promise((resolve) => setTimeout(resolve, 15))
+    assert.equal(watches.size, count)
+  }
+  await waitForWatches(before + 1)
+  abort.abort()
+  await waitForWatches(before)
+  await read
   await pointTo(servers[1])
   await click('Scale replicas')
   await page

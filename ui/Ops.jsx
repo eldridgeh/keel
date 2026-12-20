@@ -1,3 +1,4 @@
+import { useViewVisible } from './visibility.js'
 import { Terminal as XTerm } from '@xterm/xterm'
 import { FitAddon } from '@xterm/addon-fit'
 import '@xterm/xterm/css/xterm.css'
@@ -362,7 +363,9 @@ function Forward({ obj, scope, run, busy, request, notify }) {
   )
   const [local, setLocal] = useState('')
   const [rows, set] = useState([])
+  const visible = useViewVisible()
   useEffect(() => {
+    if (!visible) return
     let valid = true,
       timer
     const errors = new Map()
@@ -388,7 +391,7 @@ function Forward({ obj, scope, run, busy, request, notify }) {
       valid = false
       clearTimeout(timer)
     }
-  }, [])
+  }, [visible])
   return (
     <>
       {obj && (

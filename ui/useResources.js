@@ -1,3 +1,4 @@
+import { useViewVisible } from './visibility.js'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { checking } from './permissionStore.js'
 import { run } from './bridge.js'
@@ -61,16 +62,11 @@ export default function useResources({
   const [list, set] = useState({ key: '', items: [] })
   const [busy, loading] = useState(false)
   const [more, appending] = useState(false)
-  const [visible, visibility] = useState(!document.hidden)
+  const visible = useViewVisible()
   const [polling, poll] = useState(false)
   const ref = useRef(),
     latest = useRef(list)
   latest.current = list
-  useEffect(() => {
-    const change = () => visibility(!document.hidden)
-    document.addEventListener('visibilitychange', change)
-    return () => document.removeEventListener('visibilitychange', change)
-  }, [])
   useEffect(() => {
     if (!connected) return
     if (listBlocked) {

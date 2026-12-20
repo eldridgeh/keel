@@ -31,9 +31,10 @@ function explain(check) {
 export function permissionStore(call, { limit = 6, ttl = 60000 } = {}) {
   const entries = new Map()
   const queue = new Set()
+  let active = true
   let running = 0
   function drain() {
-    while (running < limit && queue.size) {
+    while (active && running < limit && queue.size) {
       const entry = queue.values().next().value
       queue.delete(entry)
       if (!entry.listeners.size) continue
@@ -78,7 +79,7 @@ export function permissionStore(call, { limit = 6, ttl = 60000 } = {}) {
   }
   function schedule(entry) {
     clearTimeout(entry.timer)
-    if (entry.pending || !entry.listeners.size) return
+    if (!active || entry.pending || !entry.listeners.size) return
     const after = entry.expires - Date.now()
     if (after <= 0) {
       // Recheck mutations before re-enabling them. Background read
@@ -172,5 +173,11 @@ export function permissionStore(call, { limit = 6, ttl = 60000 } = {}) {
       prune()
     }
   }
-  return { subscribe, reason: (check) => evaluate(check) }
+  function setActive(value) {
+    if (value === active) return
+    active = value
+    queue.clear()
+    for (const entry of entries.values()) schedule(entry)
+  }
+  return { setActive, subscribe, reason: (check) => evaluate(check) }
 }

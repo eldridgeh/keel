@@ -1,3 +1,4 @@
+import { useViewVisible } from './visibility.js'
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import Wave from './Wave.jsx'
 import {
@@ -577,8 +578,9 @@ export default function Pipeline({
       alive.current = false
     }
   }, [])
+  const visible = useViewVisible()
   useEffect(() => {
-    if (!running || paused) return
+    if (!running || paused || !visible) return
     const timer = setTimeout(async () => {
       try {
         const job = await call({
@@ -596,7 +598,7 @@ export default function Pipeline({
       }
     }, 1200)
     return () => clearTimeout(timer)
-  }, [result, running, paused])
+  }, [result, running, paused, visible])
 
   const preview = () => {
     if (previewBlocked) return

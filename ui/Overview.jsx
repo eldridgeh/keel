@@ -1,3 +1,4 @@
+import { useViewVisible } from './visibility.js'
 import React, {
   useEffect,
   useLayoutEffect,
@@ -155,6 +156,7 @@ function display(n, scale) {
 const observed = new Map()
 // Never splice a recreated pod's history into its predecessor's graph.
 function useSamples(call, pod, interval, op) {
+  const visible = useViewVisible()
   const request = useRef(call)
   request.current = call
   const current = useRef(pod)
@@ -173,15 +175,11 @@ function useSamples(call, pod, interval, op) {
   )
   const [state, setState] = useState({})
   useEffect(() => {
-    if (!uid || blocked) return
+    if (!uid || blocked || !visible) return
     let cancelled = false,
       timer
     async function poll() {
       if (cancelled) return
-      if (document.hidden) {
-        timer = setTimeout(poll, interval)
-        return
-      }
       const p = current.current
       const name = podName(p),
         namespace = p.metadata.namespace
@@ -251,7 +249,7 @@ function useSamples(call, pod, interval, op) {
       cancelled = true
       clearTimeout(timer)
     }
-  }, [uid, interval, op, blocked])
+  }, [uid, interval, op, blocked, visible])
   if (blocked) return blocked === checking ? {} : { blocked, error: blocked }
   return state.uid === uid ? state : {}
 }

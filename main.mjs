@@ -9,7 +9,7 @@ import { ops, cleanup } from './src/ops.mjs'
 import { targets, send } from './src/agents.mjs'
 
 const key = 'navigation'
-async function route(a, orca, remember) {
+async function route(a, orca, remember, signal) {
   switch (a.op) {
     case 'contexts':
       return openConfig(a.config, a.binding)
@@ -25,6 +25,20 @@ async function route(a, orca, remember) {
   if (!a.binding) throw Error('Open Kubeconfig and load contexts to connect.')
   return withBinding(a.binding, async () => {
     await verifyBinding(a.config)
+    // Orca cancels the request on timeout or frame disposal. A retained
+    // watch normally ends via stopWatch, but a destroyed frame cannot send it.
+    if (a.op === 'watch' && signal) {
+      signal.throwIfAborted()
+      const cancel = () => {
+        void cluster({ op: 'stopWatch', session: a.session })
+      }
+      signal.addEventListener('abort', cancel, { once: true })
+      try {
+        return await cluster(a)
+      } finally {
+        signal.removeEventListener('abort', cancel)
+      }
+    }
     return dispatch(a, orca, remember)
   })
 }
@@ -101,7 +115,11 @@ function page(data) {
 
 export default function activate(orca, remember) {
   const view = workspaceViews(orca)
-  orca.panels.handle('keel.request', async (input) => {
+  let active = 0,
+    lastWarning = -Infinity
+  orca.panels.handle('keel.request', async (input, context) => {
+    active++
+    let timer
     try {
       if (input.op === 'more') return page(take(input.id, 'out'))
       if (input.op === 'upload') {
@@ -109,13 +127,38 @@ export default function activate(orca, remember) {
         return { id: keep(data, 'in') }
       }
       const a = input.op === 'finish' ? JSON.parse(take(input.id, 'in')) : input
+      // Report stalled requests without logging parameters, credentials or payloads.
+      const op = /^[a-zA-Z.]{1,48}$/.test(a.op) ? a.op : 'request'
+      const threshold = op === 'watch' ? 25000 : 10000
+      timer = setTimeout(() => {
+        const now = performance.now()
+        if (now - lastWarning < 30000) return
+        lastWarning = now
+        orca.log?.(
+          'Keel: ' +
+            op +
+            ' pending for ' +
+            threshold / 1000 +
+            's, ' +
+            active +
+            ' panel requests in flight.',
+        )
+      }, threshold)
+      timer.unref()
       if (a.op?.startsWith('view.')) return page(JSON.stringify(await view(a)))
-      return page(JSON.stringify((await route(a, orca, remember)) ?? null))
+      return page(
+        JSON.stringify(
+          (await route(a, orca, remember, context?.signal)) ?? null,
+        ),
+      )
     } catch (e) {
       return {
         failure: String(e?.message || e).slice(0, 8000),
         ...(e.code === 'KEEL_CONFIG_CHANGED' ? { changed: true } : {}),
       }
+    } finally {
+      active--
+      clearTimeout(timer)
     }
   })
 }

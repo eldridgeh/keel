@@ -7,7 +7,7 @@
   "scripts": {
     "build": "node build.mjs",
     "test": "node --test test/*.test.mjs",
-    "test:ui": "node test/browser.mjs && node test/views.mjs && node test/setup.mjs && node test/objects-ui.mjs && node test/telemetry-views.mjs && node test/fleet-ui.mjs && node test/paging.mjs && node test/binding.mjs && node test/permissions-ui.mjs && node test/workspace-ui.mjs"
+    "test:ui": "node test/browser.mjs && node test/views.mjs && node test/setup.mjs && node test/objects-ui.mjs && node test/telemetry-views.mjs && node test/fleet-ui.mjs && node test/paging.mjs && node test/binding.mjs && node test/permissions-ui.mjs && node test/workspace-ui.mjs && node test/visibility.mjs"
   },
   "dependencies": {
     "@kubernetes/client-node": "2.0.3",

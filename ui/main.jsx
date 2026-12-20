@@ -215,6 +215,9 @@ function App({ selection, move }) {
     refresh,
     restore,
   })
+  useLayoutEffect(() => {
+    access.setActive(visible)
+  }, [access, visible])
   const items = key === list.key ? list.items : []
   const filtered = useMemo(
     () =>

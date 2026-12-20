@@ -158,6 +158,12 @@ Keel is a trusted worker running as your OS user. It asks Orca for plugin storag
 
 Agent drafts exclude raw Secret evidence and kubeconfig file contents. An agent with MCP access can read Secrets directly if its kubeconfig permits that. Logs, diffs, other manifests and paths can still reveal private information. Check the final text before sending. The local bot CLI receives the prompt as an argument. Orca and the chosen provider may retain messages and automation history.
 
+## Troubleshooting a slow panel
+
+Run `orca plugin logs eldridgeh.keel` on macOS or `orca-ide plugin logs eldridgeh.keel` on Linux for recent worker messages. Keel reports the operation name, elapsed threshold and number of active panel requests when a request takes over 10 seconds (25 seconds for a watch). These warnings are limited to one per 30 seconds and omit request arguments and response bodies. A warning means an operation is still pending, which can be normal for Helm or other long operations.
+
+Hiding a retained panel pauses resource watches, recurring Events and log reads, overview samples, permission refreshes and setup status polling. Returning resumes them. Active port forwards, shell sessions and submitted installation jobs can keep running. Closing a frame cancels pending watch reads when Orca signals cancellation.
+
 ## Develop
 
 Contributors can rebuild with Node.js 24. The browser check uses an existing Chromium executable. Tests use loopback API and WebSocket fixtures, local MCP stdio and fake agent destinations. The optional Helm archive test runs when `KEEL_TEST_HELM_ARCHIVE` points to the official archive for this host. For offline chart rendering, set `KEEL_HELM_PATH` to the Helm executable and `KEEL_TEST_PIPELINE_CHARTS` to the directory of pinned archives. `KEEL_COLLECTOR_BIN` can point to the directory containing `vmagent-prod`, `vmalert-prod` and `otelcol-contrib` for native configuration checks.
