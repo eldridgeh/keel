@@ -1,0 +1,106 @@
+{
+  "catalogVersion": 2,
+  "name": "Keel for Kubernetes",
+  "owner": "eldridgeh",
+  "plugins": [
+    {
+      "id": "eldridgeh.keel",
+      "source": {
+        "kind": "git",
+        "url": "git@github.com:eldridgeh/keel.git",
+        "ref": "main"
+      },
+      "description": "Trace Kubernetes incidents across workloads, metrics, logs and events. Manage nodes, storage and Helm alongside your Orca agents.",
+      "releases": [
+        {
+          "version": "1.3.0",
+          "commit": "079b0c60935690c7539b4a2a01c49f5163882f2c",
+          "contentHash": "cc267728732f8395aae9392fa5ae889a8f178824ea7d203bb441e78c8de224b7",
+          "execution": "trusted-worker",
+          "minimumOrca": "1.4.315",
+          "name": "Keel for Kubernetes",
+          "contributes": [
+            {
+              "kind": "panels",
+              "name": "Keel"
+            },
+            {
+              "kind": "statusBarItems",
+              "name": "Keel"
+            },
+            {
+              "kind": "mcpServers",
+              "name": "keel-kubernetes",
+              "detail": "sh -c { IFS= read -r node && IFS= read -r entry; } < \"$HOME/.config/keel/runtime\" || exit 1; ELECTRON_RUN_AS_NODE=1 exec \"$node\" \"$entry\""
+            }
+          ],
+          "capabilities": [
+            "storage:own",
+            "workspace:read",
+            "agent:launch"
+          ],
+          "images": {
+            "icon": {
+              "path": "assets/icon.png",
+              "alt": "Keel for Kubernetes",
+              "sha256": "226e391e3ff3a0925fb9b4770c671dbdf8d3ef453b61890d470e13bfa9cad7b0",
+              "width": 256,
+              "height": 256
+            },
+            "cover": {
+              "path": "assets/cover.png",
+              "alt": "Keel links a Service to a Deployment with an out-of-memory pod, its sampled metrics and recent logs.",
+              "sha256": "ee0275ab9ad9e775f1e6a48f5a201db0dae0fb84d5c7044f3ba1b0eab3b6287e",
+              "width": 1600,
+              "height": 1000
+            },
+            "screenshots": [
+              {
+                "path": "assets/timeline.png",
+                "alt": "Workload CPU, memory, throttling and the events around a restart.",
+                "sha256": "9e9d49048dd042d45eda6ef7ffb3fa2fde41a9c9ffdfcaa9c6d1ad0d2b6384e3",
+                "width": 1480,
+                "height": 940
+              },
+              {
+                "path": "assets/service.png",
+                "alt": "Service ports and the readiness of individual endpoints in a dialog.",
+                "sha256": "4769b636f14dc7f5028416e1a220080f2291ae1b3f2aefa575c2b60aabfa4c56",
+                "width": 1600,
+                "height": 1000
+              },
+              {
+                "path": "assets/monitoring.png",
+                "alt": "Monitoring setup showing detected services and missing components.",
+                "sha256": "7fba3ddcceb526e307856de44573115a29600c3a37d0e49d80c6be6e6b587646",
+                "width": 1480,
+                "height": 940
+              },
+              {
+                "path": "assets/logs.png",
+                "alt": "Combined container logs with timestamps, severity and pod names.",
+                "sha256": "55c9f6926f35eab1dc8f33a7878b8d6b6d94d8edccf047a824f5a079a4bfe3c7",
+                "width": 1600,
+                "height": 1000
+              },
+              {
+                "path": "assets/revisions.png",
+                "alt": "Two Deployment revisions differ in their memory limit.",
+                "sha256": "d895e0cf6e5663564d42638590dfb45bfffdc717e7b96cf230abcb94c9b8d6b2",
+                "width": 1600,
+                "height": 1000
+              },
+              {
+                "path": "assets/handoff.png",
+                "alt": "An editable question with events, logs and a revision diff selected for an Orca bot.",
+                "sha256": "efae40218f0d4a86fedc1b0c1fb3422c782305057e6b6f05e4ae3b09282c230b",
+                "width": 1600,
+                "height": 1000
+              }
+            ]
+          }
+        }
+      ]
+    }
+  ]
+}

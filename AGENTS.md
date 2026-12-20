@@ -18,3 +18,7 @@ The root is the installable plugin. The panel runs in an isolated frame. Route o
 The agent message is a reviewable snapshot. Keep kubeconfig contents and Secret payloads out of it. Do not send on preview. Keep test data in `test/`.
 
 Change sources, run `npm run build` and commit updated `panel.html` and `runtime/` together. Use the focused checks in the README. Keep credentials, node_modules, browser binaries and build archives outside the release tree.
+
+## Releases
+
+Plugin changes merged into main publish automatically. Leave the manifest version alone for patches. For a minor or major release, set a higher stable version in orca-plugin.json. The release workflow synchronizes package and MCP versions, rebuilds, tests, tags the plugin commit and updates orca-catalog.json. Do not hand-edit release history or move existing tags.

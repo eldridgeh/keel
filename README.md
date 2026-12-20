@@ -8,10 +8,11 @@ The screenshots show the bundled panel with synthetic data from the browser test
 
 ## Install
 
-With Orca 1.4.315 or later on macOS or Linux, install from Git and use `git@github.com:eldridgeh/keel.git`. Or run the following on macOS with Git access to the repository.
+For automatic updates in Orca 1.4.315 or later, add `git@github.com:eldridgeh/keel.git` as a **catalog source** on branch `main` in Settings → Plugins. Install Keel from that catalog and enable automatic updates. A direct Git install stays separate from the catalog update channel. If you already installed via Git, switch to the catalog installation. The equivalent macOS commands are
 
 ```sh
-orca plugin install git@github.com:eldridgeh/keel.git
+orca plugin catalog add git@github.com:eldridgeh/keel.git --ref main
+orca plugin install eldridgeh.keel
 ```
 
 On Linux, use `orca-ide` for the CLI name. Orca shows the requested access and the approval command for that exact build. Open **Keel** in the sidebar. Add a working kubeconfig and choose a context. The panel, Kubernetes SDK, terminal and MCP server ship together. No separate installation of Node.js, npm, kubectl, a terminal app or Helm is needed.
@@ -174,6 +175,9 @@ orca plugin release-entry .
 
 ## Publishing
 
-The community directory indexes a public repository with the `orca-plugin` topic and a version tag matching the manifest. This version corresponds to `v1.3.0`. See [Orca's listing requirements](https://orca.dev/plugins/add) and [Keel's listing status](https://orca.dev/plugins/eldridgeh/keel).
+GitHub Actions releases plugin changes on `main`. It builds and tests Keel, increments the patch unless the manifest already specifies a higher stable version, and publishes the version tag and updated catalog together. The catalog keeps the latest 32 releases. Documentation, tests and release tooling alone do not trigger a version bump. Private catalog updates follow Orca’s waiting period and may require approval for new permissions.
+
+
+The community directory indexes a public repository with the `orca-plugin` topic and a version tag matching the manifest. See [Orca's listing requirements](https://orca.dev/plugins/add) and [Keel's listing status](https://orca.dev/plugins/eldridgeh/keel).
 
 [Apache License 2.0](LICENSE)
