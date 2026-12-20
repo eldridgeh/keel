@@ -14,14 +14,22 @@ const bundle = await build({
       import {createRoot} from 'react-dom/client'
       import './ui/theme.css'
       import Telemetry from './ui/Telemetry.jsx'
+      import {PermissionsProvider} from './ui/Permissions.jsx'
       import {telemetryFixture} from './test/telemetry.fixture.mjs'
       const root = createRoot(document.getElementById('host'))
       const scope = {context:'east', namespace:'commerce', name:'checkout-api'}
       const obj = {kind:'Deployment', metadata:{uid:'current'}}
+      const readOnly = async ({op, verb}) => {
+        if (op !== 'access.check') throw Error('Unexpected permission request ' + op)
+        return {allowed: verb === 'get' || verb === 'list'}
+      }
       const call = async a => {
         const result = await telemetryFixture(a)
         if (a.op === 'telemetry.discover') {
           result.sources.find(s => s.id === 'victoriaMetrics').status = 'empty'
+          result.sources.find(s => s.id === 'alertmanager').proxyNames = {
+            'monitoring/alertmanager:9093': 'https:alertmanager:9093',
+          }
         }
         if (a.op === 'telemetry.logs') {
           result.entries = Array(14).fill(result.entries).flat()
@@ -39,8 +47,10 @@ const bundle = await build({
           return () => d.close()
         },[])
         return <dialog ref={host} style={{width:'98vw',height:'95vh',padding:10}}>
-          <Telemetry {...{scope, obj, call, modal, mode:modal.mode, publish,
-            openResource:child, go:child, ask:child}} />
+          <PermissionsProvider call={readOnly}>
+            <Telemetry {...{scope, obj, call, modal, mode:modal.mode, publish,
+              openResource:child, go:child, ask:child}} />
+          </PermissionsProvider>
         </dialog>
       }
       let modal = {mode:'monitoring'}
@@ -136,6 +146,30 @@ try {
   await visible.getByText(/4 spans/).click()
   assert.match((await current()).traceId, /^[a-f0-9]{32}$/)
   await page.keyboard.press('Escape')
+  // Alertmanager lives outside the workload namespace. The proxy name
+  // must include its TLS prefix even on a nonstandard port.
+  await click('Alerts')
+  const create = button('New silence')
+  await create.hover()
+  const tooltip = page.getByRole('tooltip')
+  assert.match(
+    await tooltip.innerText(),
+    /create services\/proxy.*https:alertmanager:9093.*monitoring/,
+  )
+  assert.ok(await create.isDisabled())
+  await create.press('Enter')
+  assert.equal(await page.getByLabel('Created by').count(), 0)
+  await page.getByRole('button', { name: /Silences ·/ }).click()
+  await page.getByText('Inventory cache migration').click()
+  const expire = button('Expire silence')
+  await expire.focus()
+  assert.match(
+    await tooltip.innerText(),
+    /delete services\/proxy.*https:alertmanager:9093.*monitoring/,
+  )
+  assert.ok(await expire.isDisabled())
+  await page.keyboard.press('Escape')
+  await click('Close details')
   await page.evaluate(() => {
     document.body.dataset.theme = 'light'
     window.timeline()

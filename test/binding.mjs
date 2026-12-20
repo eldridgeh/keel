@@ -13,10 +13,19 @@ const home = await mkdtemp(join(tmpdir(), 'keel-panel-'))
 process.env.HOME = process.env.USERPROFILE = home
 const config = join(home, 'config')
 const requests = []
+const reviews = '/apis/authorization.k8s.io/v1/selfsubjectaccessreviews'
+const observation = (r) =>
+  r.method === 'GET' || (r.method === 'POST' && r.path === reviews)
 const servers = ['red', 'blue'].map((name) =>
   createServer((req, res) => {
     const url = new URL(req.url, 'http://localhost')
     requests.push({ name, method: req.method, path: url.pathname })
+    if (req.method === 'POST' && url.pathname === reviews) {
+      req.resume()
+      res.writeHead(201, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ status: { allowed: true } }))
+      return
+    }
     const group = { groupVersion: 'apps/v1', version: 'v1' }
     const resource = (kind, name) => ({
       kind,
@@ -148,7 +157,7 @@ try {
     true,
   )
   assert.equal(
-    requests.some((r) => r.name === 'blue' || r.method !== 'GET'),
+    requests.some((r) => r.name === 'blue' || !observation(r)),
     false,
   )
   await click('Dismiss')
@@ -161,7 +170,7 @@ try {
     true,
   )
   assert.ok(requests.some((r) => r.name === 'blue'))
-  assert.ok(requests.every((r) => r.method === 'GET'))
+  assert.ok(requests.every(observation))
   assert.deepEqual(errors, [])
   console.log(
     'Passed bundled panel retarget, stale read/write rejection, draft preservation and explicit reconnect.',

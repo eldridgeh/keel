@@ -176,7 +176,15 @@ export async function openConfig(config, expected) {
   return withBinding(stamp, async () => {
     const result = await contexts(config)
     await verifyBinding(config)
-    return { ...result, binding: stamp }
+    // The panel checks Helm's release records against the same storage
+    // driver as the worker. Only return a recognized driver name.
+    const driver = process.env.HELM_DRIVER
+    const helmDriver = ['configmap', 'configmaps', 'sql', 'memory'].includes(
+      driver,
+    )
+      ? driver
+      : 'secret'
+    return { ...result, binding: stamp, helmDriver }
   })
 }
 

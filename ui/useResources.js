@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
+import { checking } from './permissionStore.js'
 import { run } from './bridge.js'
 
 const id = (o) => (o.metadata.namespace || '') + '/' + o.metadata.name
@@ -42,6 +43,9 @@ function append(prev, page, kind) {
 export default function useResources({
   key,
   connected,
+  listBlocked,
+  watchBlocked,
+  holdDenied,
   binding,
   config,
   context,
@@ -69,6 +73,19 @@ export default function useResources({
   }, [])
   useEffect(() => {
     if (!connected) return
+    if (listBlocked) {
+      loading(listBlocked === checking)
+      // Keep the original object bound to open dialogs during a grant
+      // change. Individual action checks stay live. Clear on close.
+      if (listBlocked !== checking)
+        set((last) => ({
+          key,
+          items: holdDenied && last.key === key ? last.items : [],
+          error: true,
+          denied: listBlocked,
+        }))
+      return
+    }
     const state = {
       args: {
         binding,
@@ -120,7 +137,15 @@ export default function useResources({
       active = false
       ref.current = null
     }
-  }, [connected, key, version, type?.namespaced, notify])
+  }, [
+    connected,
+    key,
+    version,
+    type?.namespaced,
+    notify,
+    listBlocked,
+    holdDenied,
+  ])
   const loadMore = useCallback(() => {
     const { cursor, state } = latest.current
     if (!cursor || !state || ref.current !== state || state.pending) return
@@ -155,7 +180,8 @@ export default function useResources({
       poll(true)
       timer = setTimeout(refresh, 15000)
     }
-    if (!state?.rv || list.error) {
+    if (listBlocked || watchBlocked === checking) return
+    if (!state?.rv || list.error || watchBlocked) {
       fallback()
       return () => clearTimeout(timer)
     }
@@ -176,6 +202,9 @@ export default function useResources({
     }
   }, [
     connected,
+    listBlocked,
+    watchBlocked,
+    holdDenied,
     enabled,
     visible,
     busy,

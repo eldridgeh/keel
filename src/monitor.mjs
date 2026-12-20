@@ -220,6 +220,7 @@ export function inventory(yaml) {
       .filter(Boolean)
     resources.push({
       kind,
+      apiVersion: obj.apiVersion,
       name: metadata.name,
       namespace: metadata.namespace || '',
       storage,

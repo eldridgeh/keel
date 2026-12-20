@@ -11,6 +11,7 @@ import {
   X,
 } from 'lucide-react'
 import Wave from './Wave.jsx'
+import { Permit, need, anyOf, usePermission, checking } from './Permissions.jsx'
 import { views } from './features.js'
 import './Fleet.css'
 
@@ -18,6 +19,59 @@ import './Fleet.css'
 // Retain navigation and scroll positions only for that history entry.
 const navigation = new WeakMap()
 const remembered = new WeakMap()
+
+export function fleetRead(mode, target) {
+  if (mode === 'overview') return need('list', 'nodes')
+  if (!target?.name) return null
+  return mode === 'node'
+    ? need('get', 'nodes', '', target.name)
+    : need('get', 'pods', target.namespace, target.name)
+}
+function detailChecks(mode, target) {
+  return anyOf(
+    mode === 'node'
+      ? need('get', 'nodes')
+      : need('get', 'pods', target.namespace),
+    fleetRead(mode, target),
+  )
+}
+
+function PodOption({ pod }) {
+  const reason = usePermission(detailChecks('scheduling', pod))
+  return (
+    <option value={pod.uid} disabled={!!reason} title={reason || undefined}>
+      {pod.name}
+    </option>
+  )
+}
+
+const nodeEdit = (node) => [
+  fleetRead('node', node),
+  need('patch', 'nodes', '', node.name),
+]
+// A resumed drain is bound to the original Pod UIDs. Never ask for
+// permission to evict a replacement, a DaemonSet, or another skipped Pod.
+function useNodeChecks(node, type, report, allowEmptyDir = false) {
+  const drain = type === 'drain'
+  const checks = drain
+    ? [
+        fleetRead('node', node),
+        need('list', 'pods'),
+        !node.cordoned &&
+          !report?.resume &&
+          need('patch', 'nodes', '', node.name),
+      ]
+    : nodeEdit(node)
+  const blocked = usePermission(checks)
+  if (!drain || blocked || !node.pods) return checks
+  const pending = report?.resume && new Set(report.resume.pending)
+  for (const p of node.pods) {
+    if (pending && !pending.has(p.uid)) continue
+    if (p.skip && !(allowEmptyDir && p.skip === 'Local emptyDir')) continue
+    checks.push(need('create', 'pods', p.namespace, p.name, 'eviction'))
+  }
+  return checks
+}
 
 const num = (n, dp = 1) =>
   n.toLocaleString(undefined, { maximumFractionDigits: dp })
@@ -110,36 +164,46 @@ function PodList({ pods, go }) {
     <div className="fl-group">
       {pods.map((p) => (
         <div key={p.uid} className="fl-split">
-          <button
-            className="fl-row"
-            onClick={() => go(target('scheduling', p))}
+          <Permit
+            lazy={pods.length > 20}
+            checks={detailChecks('scheduling', p)}
           >
-            <span className="grow">
-              {p.name}
-              <small>
-                {p.namespace}
-                {p.node ? ' · ' + p.node : ''}
-              </small>
-            </span>
-            <small
-              className={
-                p.reason === 'Running' || p.reason === 'Succeeded'
-                  ? 'mut'
-                  : p.state === 'Pending'
-                    ? 'gold'
-                    : 'red'
-              }
-            >
-              {p.reason}
-            </small>
-          </button>
-          {p.state === 'Pending' && !p.node && (
             <button
-              className="blue"
+              className="fl-row"
               onClick={() => go(target('scheduling', p))}
             >
-              Why?
+              <span className="grow">
+                {p.name}
+                <small>
+                  {p.namespace}
+                  {p.node ? ' · ' + p.node : ''}
+                </small>
+              </span>
+              <small
+                className={
+                  p.reason === 'Running' || p.reason === 'Succeeded'
+                    ? 'mut'
+                    : p.state === 'Pending'
+                      ? 'gold'
+                      : 'red'
+                }
+              >
+                {p.reason}
+              </small>
             </button>
+          </Permit>
+          {p.state === 'Pending' && !p.node && (
+            <Permit
+              lazy={pods.length > 20}
+              checks={detailChecks('scheduling', p)}
+            >
+              <button
+                className="blue"
+                onClick={() => go(target('scheduling', p))}
+              >
+                Why?
+              </button>
+            </Permit>
           )}
         </div>
       ))}
@@ -180,24 +244,26 @@ function Overview({ d, go, view, setView }) {
       <div key={view} className="fl-block fade">
         <div className="fl-group">
           {(view === 'Nodes' ? d.nodes : bad).map((n) => (
-            <button
+            <Permit
               key={n.uid}
-              className="fl-row"
-              onClick={() => go(target('node', n))}
+              lazy={d.nodes.length > 20}
+              checks={detailChecks('node', n)}
             >
-              <Server className={color(n)} size={16} />
-              <span className="grow">
-                {n.name}
-                <small>{nodeStatus(n)}</small>
-              </span>
-              <small className="fl-compute">
-                CPU {amount('cpu', n.usage?.cpu)}
-                <br />
-                {amount('memory', n.usage?.memory)}
-              </small>
-              <small>{n.requested?.pods ?? '—'} pods</small>
-              <ChevronRight size={14} />
-            </button>
+              <button className="fl-row" onClick={() => go(target('node', n))}>
+                <Server className={color(n)} size={16} />
+                <span className="grow">
+                  {n.name}
+                  <small>{nodeStatus(n)}</small>
+                </span>
+                <small className="fl-compute">
+                  CPU {amount('cpu', n.usage?.cpu)}
+                  <br />
+                  {amount('memory', n.usage?.memory)}
+                </small>
+                <small>{n.requested?.pods ?? '—'} pods</small>
+                <ChevronRight size={14} />
+              </button>
+            </Permit>
           ))}
         </div>
         {view === 'Problems' && <PodList pods={d.problems} go={go} />}
@@ -217,6 +283,8 @@ function Overview({ d, go, view, setView }) {
 }
 
 function Node({ d, openResource, go, edit, view, setView, report }) {
+  const checks = nodeEdit(d)
+  const drain = useNodeChecks(d, 'drain', report, report?.resume?.allowEmptyDir)
   return (
     <>
       <div className="fl-nodehead">
@@ -228,18 +296,27 @@ function Node({ d, openResource, go, edit, view, setView, report }) {
               .join(' · ')}
           </small>
         </div>
-        <button
-          onClick={() => edit({ type: d.cordoned ? 'uncordon' : 'cordon' })}
-        >
-          {d.cordoned ? 'Uncordon' : 'Cordon'}
-        </button>
-        <button
-          className="danger fl-drain-button"
-          disabled={!d.pods}
-          onClick={() => edit({ type: 'drain' })}
-        >
-          {report?.resume ? 'Resume drain' : 'Drain'}
-        </button>
+        <Permit checks={checks}>
+          <button
+            onClick={() => edit({ type: d.cordoned ? 'uncordon' : 'cordon' })}
+          >
+            {d.cordoned ? 'Uncordon' : 'Cordon'}
+          </button>
+        </Permit>
+        <Permit checks={drain}>
+          <button
+            className="danger fl-drain-button"
+            disabled={!d.pods}
+            title={
+              !d.pods
+                ? 'Cannot inspect the Pods assigned to this node.'
+                : undefined
+            }
+            onClick={() => edit({ type: 'drain' })}
+          >
+            {report?.resume ? 'Resume drain' : 'Drain'}
+          </button>
+        </Permit>
       </div>
       <Capacity row={d} />
       <div className="fl-tabs">
@@ -281,9 +358,11 @@ function Node({ d, openResource, go, edit, view, setView, report }) {
                 </div>
               ))}
             </div>
-            <button onClick={() => openResource('nodes', d.name, '')}>
-              Inspect node <ChevronRight size={14} />
-            </button>
+            <Permit checks={need('list', 'nodes')}>
+              <button onClick={() => openResource('nodes', d.name, '')}>
+                Inspect node <ChevronRight size={14} />
+              </button>
+            </Permit>
           </>
         )}
         {view === 'Pods' &&
@@ -306,25 +385,28 @@ function Node({ d, openResource, go, edit, view, setView, report }) {
                 : d.taints
             return (
               <>
-                <button className="fl-add" onClick={() => edit({ type })}>
-                  Add {type}
-                </button>
+                <Permit checks={checks}>
+                  <button className="fl-add" onClick={() => edit({ type })}>
+                    Add {type}
+                  </button>
+                </Permit>
                 <div className="fl-group">
                   {items.map((x) => (
-                    <button
-                      key={x.key + x.effect}
-                      className="fl-row"
-                      onClick={() => edit({ type, ...x, existing: true })}
-                    >
-                      <span className="grow">
-                        {x.key}
-                        <small className="code">
-                          {x.value || '(empty)'}
-                          {x.effect ? ' · ' + x.effect : ''}
-                        </small>
-                      </span>
-                      <ChevronRight size={16} />
-                    </button>
+                    <Permit checks={checks} key={x.key + x.effect}>
+                      <button
+                        className="fl-row"
+                        onClick={() => edit({ type, ...x, existing: true })}
+                      >
+                        <span className="grow">
+                          {x.key}
+                          <small className="code">
+                            {x.value || '(empty)'}
+                            {x.effect ? ' · ' + x.effect : ''}
+                          </small>
+                        </span>
+                        <ChevronRight size={16} />
+                      </button>
+                    </Permit>
                   ))}
                 </div>
                 {!items.length && (
@@ -356,12 +438,14 @@ function Scheduling({ d, go, openResource, view, setView }) {
               ? 'Assigned to ' + d.assigned
               : d.reason || event?.reason || d.state || 'Awaiting scheduler'}
           </strong>
-          <button
-            className="bare"
-            onClick={() => openResource('pods', d.name, d.namespace)}
-          >
-            Pod <ChevronRight size={14} />
-          </button>
+          <Permit checks={need('list', 'pods', d.namespace)}>
+            <button
+              className="bare"
+              onClick={() => openResource('pods', d.name, d.namespace)}
+            >
+              Pod <ChevronRight size={14} />
+            </button>
+          </Permit>
         </div>
         <small>
           {d.scheduler} · {d.namespace}
@@ -440,43 +524,48 @@ function Scheduling({ d, go, openResource, view, setView }) {
             )}
             <div className="fl-group">
               {rows.map((r) => (
-                <button
-                  className="fl-row"
+                <Permit
                   key={r.uid}
-                  onClick={() => go(target('node', r))}
+                  lazy={rows.length > 20}
+                  checks={detailChecks('node', r)}
                 >
-                  <span className="grow">
-                    {r.name}
-                    <small
-                      className={
-                        r.blockers.length
-                          ? 'red'
-                          : r.assessment === 'unknown' || !r.available
-                            ? 'gold'
-                            : 'mut'
-                      }
-                    >
-                      {r.blockers.join(' · ') ||
-                        (!r.available
-                          ? 'Resource fit unknown'
-                          : r.assessment === 'unknown'
-                            ? 'Placement uncertain'
-                            : 'No conflict found in these checks')}
-                    </small>
-                    {r.notes.length > 0 && (
-                      <small className="gold">{r.notes.join(' · ')}</small>
-                    )}
-                    {r.available && (
-                      <small>
-                        Free by requests ·{' '}
-                        {Object.entries(r.available)
-                          .map(([k, v]) => k + ' ' + amount(k, v))
-                          .join(' · ')}
+                  <button
+                    className="fl-row"
+                    onClick={() => go(target('node', r))}
+                  >
+                    <span className="grow">
+                      {r.name}
+                      <small
+                        className={
+                          r.blockers.length
+                            ? 'red'
+                            : r.assessment === 'unknown' || !r.available
+                              ? 'gold'
+                              : 'mut'
+                        }
+                      >
+                        {r.blockers.join(' · ') ||
+                          (!r.available
+                            ? 'Resource fit unknown'
+                            : r.assessment === 'unknown'
+                              ? 'Placement uncertain'
+                              : 'No conflict found in these checks')}
                       </small>
-                    )}
-                  </span>
-                  <ChevronRight size={15} />
-                </button>
+                      {r.notes.length > 0 && (
+                        <small className="gold">{r.notes.join(' · ')}</small>
+                      )}
+                      {r.available && (
+                        <small>
+                          Free by requests ·{' '}
+                          {Object.entries(r.available)
+                            .map(([k, v]) => k + ' ' + amount(k, v))
+                            .join(' · ')}
+                        </small>
+                      )}
+                    </span>
+                    <ChevronRight size={15} />
+                  </button>
+                </Permit>
               ))}
             </div>
             {!rows.length && (
@@ -590,6 +679,8 @@ function Editor({
     report?.resume?.allowEmptyDir ?? false,
   )
   const { type, existing } = draft
+  const checks = useNodeChecks(d, type, report, allowEmptyDir)
+  const blocked = usePermission(checks)
   const editing = ['label', 'taint'].includes(type)
   const title = editing
     ? (existing ? 'Edit ' : 'Add ') + type
@@ -606,7 +697,7 @@ function Editor({
     return () => dialog.close()
   }, [])
   async function submit(action) {
-    if (busy) return
+    if (busy || blocked) return
     setBusy(true)
     try {
       const result = await call({
@@ -756,13 +847,15 @@ function Editor({
               </button>
               <span className="grow" />
               {report.resume && report.cordoned && (
-                <button
-                  disabled={busy}
-                  className="destructive"
-                  onClick={() => submit('set')}
-                >
-                  {busy ? 'Requesting…' : 'Continue drain'}
-                </button>
+                <Permit checks={checks}>
+                  <button
+                    disabled={busy}
+                    className="destructive"
+                    onClick={() => submit('set')}
+                  >
+                    {busy ? 'Requesting…' : 'Continue drain'}
+                  </button>
+                </Permit>
               )}
             </div>
           </>
@@ -869,25 +962,29 @@ function Editor({
             )}
             <div className="row">
               {existing && (
-                <button
-                  className="danger"
-                  disabled={busy}
-                  onClick={() => submit('remove')}
-                >
-                  Remove
-                </button>
+                <Permit checks={checks}>
+                  <button
+                    className="danger"
+                    disabled={busy}
+                    onClick={() => submit('remove')}
+                  >
+                    Remove
+                  </button>
+                </Permit>
               )}
               <span className="grow" />
               <button disabled={busy} onClick={dismiss}>
                 Cancel
               </button>
-              <button
-                className={type === 'drain' ? 'destructive' : 'primary'}
-                disabled={busy || (editing && !key.trim())}
-                onClick={() => submit('set')}
-              >
-                {busy ? 'Requesting…' : editing ? 'Save' : title}
-              </button>
+              <Permit checks={checks}>
+                <button
+                  className={type === 'drain' ? 'destructive' : 'primary'}
+                  disabled={busy || (editing && !key.trim())}
+                  onClick={() => submit('set')}
+                >
+                  {busy ? 'Requesting…' : editing ? 'Save' : title}
+                </button>
+              </Permit>
             </div>
           </>
         )}
@@ -916,6 +1013,8 @@ function Page({
   const [draft, edit] = useState(null),
     [error, fail] = useState('')
   const { mode, name, uid, namespace } = page
+  const checks = fleetRead(mode, page)
+  const blocked = usePermission(checks)
   const state = useRef(remembered.get(page) || {}).current
   const [report, setReport] = useState(state.report)
   const [view, setView] = useState(
@@ -963,7 +1062,7 @@ function Page({
   const load = () => tick((i) => i + 1)
   useEffect(() => {
     let live = true
-    if (!active) return
+    if (!active || blocked) return
     if (mode !== 'overview' && !name) {
       fail('Select a pod or node to continue.')
       setBusy(false)
@@ -995,7 +1094,17 @@ function Page({
     return () => {
       live = false
     }
-  }, [active, reload, mode, name, namespace, uid, scope.context, scope.config])
+  }, [
+    active,
+    reload,
+    mode,
+    name,
+    namespace,
+    uid,
+    scope.context,
+    scope.config,
+    blocked,
+  ])
   const evidence = () => {
     const data =
       mode === 'overview'
@@ -1056,14 +1165,16 @@ function Page({
             <span className="fl-caption">Partial</span>
           </button>
         )}
-        <button
-          disabled={busy}
-          title="Refresh snapshot"
-          aria-label="Refresh snapshot"
-          onClick={load}
-        >
-          <RefreshCw size={15} />
-        </button>
+        <Permit checks={checks}>
+          <button
+            disabled={busy}
+            title="Refresh snapshot"
+            aria-label="Refresh snapshot"
+            onClick={load}
+          >
+            <RefreshCw size={15} />
+          </button>
+        </Permit>
         <button
           disabled={!d}
           title="Ask agent"
@@ -1082,7 +1193,9 @@ function Page({
           if (active && d) state.top = e.currentTarget.scrollTop
         }}
       >
-        {!d ? (
+        {blocked && blocked !== checking ? (
+          <div className="empty">{blocked}</div>
+        ) : !d ? (
           busy ? (
             <Wave label="Reading cluster" />
           ) : (
@@ -1176,9 +1289,7 @@ export default function Fleet({ mode, obj, pods = [], ...props }) {
           }}
         >
           {options.map((p) => (
-            <option key={p.uid} value={p.uid}>
-              {p.name}
-            </option>
+            <PodOption key={p.uid} pod={p} />
           ))}
         </select>
       )}

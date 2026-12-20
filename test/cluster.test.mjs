@@ -182,6 +182,38 @@ async function setup(t) {
   }
 }
 
+test('manifest permission checks cover pasted lists and require create only for new targets without writing', async (t) => {
+  const { writes, request } = await setup(t)
+  const config = {
+    apiVersion: 'v1',
+    kind: 'ConfigMap',
+    metadata: { name: 'settings' },
+  }
+  const yaml =
+    manifest + '\n---\n' + JSON.stringify({ kind: 'List', items: [config] })
+  const existing = {
+    kind: 'deployments.apps',
+    name: 'checkout',
+    namespace: 'shop',
+  }
+  const missing = { kind: 'configmaps', name: 'settings', namespace: 'shop' }
+  assert.deepEqual(await request('manifestChecks', { yaml }), [
+    { ...existing, verb: 'get' },
+    { ...existing, verb: 'patch' },
+    { ...missing, verb: 'get' },
+    { ...missing, verb: 'patch' },
+  ])
+  assert.deepEqual(
+    await request('manifestChecks', { yaml, checkMissing: true }),
+    [{ ...missing, verb: 'create' }],
+  )
+  await assert.rejects(
+    request('manifestChecks', { yaml, namespace: 'prod' }),
+    /differs/,
+  )
+  assert.equal(writes.length, 0)
+})
+
 test('dry run and apply send identical desired state, ignoring API bookkeeping and status', async (t) => {
   const { writes, request } = await setup(t)
   assert.equal(await request('diff', { yaml: JSON.stringify(deployment) }), '')

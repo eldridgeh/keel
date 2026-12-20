@@ -1,0 +1,57 @@
+[data-keel-denied] {
+  cursor: not-allowed !important;
+  opacity: 0.57;
+  transform: none !important;
+}
+[data-keel-denied] > * {
+  pointer-events: none;
+}
+.accessTip[popover] {
+  position: fixed;
+  inset: auto;
+  z-index: 10000;
+  margin: 0;
+  padding: 8px 11px;
+  width: max-content;
+  max-width: min(330px, calc(100vw - 16px));
+  background: var(--hi);
+  color: var(--fg);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  box-shadow: 0 6px 20px #0003;
+  overflow-wrap: anywhere;
+  text-align: left;
+  font:
+    12px/1.5 -apple-system,
+    BlinkMacSystemFont,
+    'Segoe UI',
+    sans-serif;
+  pointer-events: none;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .accessTip:popover-open {
+    animation: showAccessTip 0.13s ease-out;
+  }
+  @keyframes showAccessTip {
+    from {
+      opacity: 0;
+      transform: translateY(2px);
+    }
+  }
+}
+/* Delayed shimmer keeps short reviews quiet and never resizes a control. */
+@media (prefers-reduced-motion: no-preference) {
+  [data-keel-denied='pending'] {
+    mask-image: linear-gradient(105deg, #0008 25%, #000 50%, #0008 75%);
+    mask-size: 240% 100%;
+    animation: checkAccess 1.8s 0.22s ease-in-out infinite;
+  }
+  @keyframes checkAccess {
+    from {
+      mask-position: 100% 0;
+    }
+    to {
+      mask-position: 0 0;
+    }
+  }
+}

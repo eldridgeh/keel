@@ -1,4 +1,12 @@
 import Wave from './Wave.jsx'
+import {
+  Permit,
+  anyOf,
+  checking,
+  need,
+  usePermission,
+  usePermissions,
+} from './Permissions.jsx'
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { diffLines } from 'diff'
 import { stringify } from 'yaml'
@@ -24,6 +32,35 @@ import './Inspector.css'
 const errorText = (e) => e?.message || String(e)
 const pretty = (value) =>
   typeof value === 'string' ? value : JSON.stringify(value, null, 2)
+
+const logCheck = ({ metadata: m }) =>
+  need('get', 'pods', m.namespace, m.name, 'log')
+
+export function inspectorChecks(tab, scope, obj, pods = []) {
+  if (!obj) return null
+  const { namespace, name, kind } = scope
+  switch (tab) {
+    case 'Logs': {
+      if (obj.kind === 'Pod') return logCheck(obj)
+      if (!pods.length) return null
+      // Most users can read every pod in their namespace. Try that once
+      // for large workloads, then consider grants limited to specific pods.
+      return anyOf(
+        ...(pods.length > 6 ? [need('get', 'pods', namespace, '', 'log')] : []),
+        ...pods.map(logCheck),
+      )
+    }
+    case 'YAML':
+    case 'Describe':
+      return need('get', kind, namespace, name)
+    case 'Events':
+      return need('list', 'events', namespace)
+    case 'Revisions':
+      return need('list', 'replicasets.apps', namespace)
+    default:
+      return null
+  }
+}
 
 async function copy(text, notify) {
   try {
@@ -72,24 +109,27 @@ function Action({
   active = false,
   disabled = false,
   show = false,
+  reason,
 }) {
   return (
-    <button
-      type="button"
-      title={label}
-      aria-label={label}
-      onClick={onClick}
-      disabled={disabled}
-      className={'ki-action' + (active ? ' ki-active' : '')}
-    >
-      <Icon size={15} />
-      {show && <span>{label}</span>}
-    </button>
+    <Permit reason={reason}>
+      <button
+        type="button"
+        title={label}
+        aria-label={label}
+        onClick={onClick}
+        disabled={disabled}
+        className={'ki-action' + (active ? ' ki-active' : '')}
+      >
+        <Icon size={15} />
+        {show && <span>{label}</span>}
+      </button>
+    </Permit>
   )
 }
 
 // One pending request per view. Changing selection invalidates an older reply.
-function useRead(fetch, key, notify, interval = 0) {
+function useRead(fetch, key, notify, interval = 0, blocked = '') {
   const fn = useRef(fetch)
   fn.current = fetch
   const warn = useRef(notify)
@@ -98,6 +138,10 @@ function useRead(fetch, key, notify, interval = 0) {
   const [state, setState] = useState({})
   const [pending, setPending] = useState(false)
   useEffect(() => {
+    if (blocked) {
+      setPending(false)
+      return
+    }
     let stopped = false,
       timer,
       lastError
@@ -133,10 +177,11 @@ function useRead(fetch, key, notify, interval = 0) {
       stopped = true
       clearTimeout(timer)
     }
-  }, [key, nonce, interval])
+  }, [key, nonce, interval, blocked])
   return {
     ...(state.key === key ? state : {}),
     pending,
+    blocked,
     reload: () => setNonce((n) => n + 1),
   }
 }
@@ -147,6 +192,7 @@ function Refresh({ read }) {
       icon={read.pending ? LoaderCircle : RefreshCw}
       label="Refresh view"
       disabled={read.pending}
+      reason={read.blocked}
       onClick={read.reload}
     />
   )
@@ -162,7 +208,11 @@ function Surface({ read, children, scroll, onScroll }) {
       onScroll={onScroll}
       aria-busy={read.pending}
     >
-      {message && !read.error ? (
+      {read.blocked && read.blocked !== checking ? (
+        <div className="ki-empty" role="status">
+          {read.blocked}
+        </div>
+      ) : message && !read.error ? (
         <Wave label="Loading details" />
       ) : message ? (
         <div className="ki-empty" role="status">
@@ -285,10 +335,19 @@ function Logs({
   const items = obj.kind === 'Pod' ? [obj] : pods
   const podLabel = (m) =>
     obj.kind === 'Node' && m.namespace ? m.namespace + '/' + m.name : m.name
-  const [choice, setChoice] = useState(
-    visit?.choice ??
-      (initialPod || (items.length > 6 ? podLabel(items[0].metadata) : '')),
+  const many = items.length > 6
+  const broad = usePermission(
+    many ? need('get', 'pods', obj.metadata.namespace, '', 'log') : null,
   )
+  const named = usePermissions(
+    !many || (broad && broad !== checking) ? items.map(logCheck) : [],
+  )
+  const reasons = named.length ? named : items.map(() => broad)
+  const accessible = items.filter((_, i) => !reasons[i])
+  const [picked, setChoice] = useState(visit?.choice ?? (initialPod || null))
+  const choice =
+    picked ??
+    (many && accessible.length ? podLabel(accessible[0].metadata) : '')
   const [container, setContainer] = useState(visit?.container ?? '')
   const [follow, setFollow] = useState(visit?.follow ?? true)
   const [previous, setPrevious] = useState(visit?.previous ?? false)
@@ -297,8 +356,14 @@ function Logs({
   const [tail, setTail] = useState(visit?.tail ?? 200)
   const [detail, setDetail] = useState(null)
   const scroll = useRef(null)
-  const target = items.find((i) => podLabel(i.metadata) === choice)
-  const targets = choice ? (target ? [target] : []) : items
+  const index = items.findIndex((i) => podLabel(i.metadata) === choice)
+  const target = items[index]
+  const blocked = choice
+    ? reasons[index]
+    : reasons.includes(checking)
+      ? checking
+      : !accessible.length && reasons[0]
+  const targets = choice ? (target && !blocked ? [target] : []) : accessible
   const containers = [
     ...new Set(
       targets.flatMap(({ spec }) =>
@@ -340,7 +405,7 @@ function Logs({
     if (visit)
       Object.assign(visit, {
         container,
-        choice,
+        choice: picked,
         follow,
         previous,
         tail,
@@ -352,7 +417,7 @@ function Logs({
     visit,
     focused,
     container,
-    choice,
+    picked,
     selected,
     follow,
     previous,
@@ -441,6 +506,7 @@ function Logs({
     key,
     notify,
     streaming && !detail ? 1000 : 0,
+    blocked,
   )
   const lines = useMemo(
     () =>
@@ -468,15 +534,31 @@ function Logs({
             setContainer('')
           }}
         >
-          <option value="">All pods ({items.length})</option>
-          {items.map(({ metadata: m }) => (
-            <option key={podLabel(m)}>{podLabel(m)}</option>
+          <option value="" disabled={!accessible.length}>
+            {accessible.length === items.length
+              ? 'All pods (' + items.length + ')'
+              : 'Accessible pods (' +
+                accessible.length +
+                ' of ' +
+                items.length +
+                ')'}
+          </option>
+          {items.map(({ metadata: m }, i) => (
+            <option
+              key={podLabel(m)}
+              disabled={!!reasons[i]}
+              title={reasons[i] || undefined}
+            >
+              {podLabel(m)}
+            </option>
           ))}
           {choice && !target && <option value={choice}>{choice} (gone)</option>}
         </select>
         <select
           aria-label="Container"
           className="ki-fill"
+          disabled={!!blocked}
+          title={blocked || undefined}
           value={selected}
           onChange={(e) => setContainer(e.target.value)}
         >
@@ -487,6 +569,8 @@ function Logs({
         <label>
           <input
             type="checkbox"
+            disabled={!!blocked}
+            title={blocked || undefined}
             checked={previous}
             onChange={(e) => setPrevious(e.target.checked)}
           />{' '}
@@ -495,6 +579,7 @@ function Logs({
         <Action
           icon={follow && !previous ? Pause : Play}
           label={follow && !previous ? 'Pause' : 'Follow'}
+          reason={blocked}
           disabled={previous}
           show
           active={follow && !previous}
@@ -524,6 +609,8 @@ function Logs({
         </select>
         <select
           aria-label="Log lines"
+          disabled={!!blocked}
+          title={blocked || undefined}
           value={tail}
           onChange={(e) => setTail(+e.target.value)}
         >
@@ -642,8 +729,55 @@ function Source({ text, diff = false }) {
   )
 }
 
+// A pasted draft can change its name, namespace or kind, or include a List.
+// Bind both stages to this exact draft and cluster. No dry run is sent while
+// typing. New objects need create in addition to the server-side apply patch.
+function useDraftPermission(call, yaml) {
+  const [state, set] = useState(null)
+  const current = state?.call === call && state.yaml === yaml ? state : null
+  const blocked = usePermission(current?.checks)
+  useEffect(() => {
+    if (!yaml || current?.done || blocked) return
+    let active = true
+    const checkMissing = !!current
+    const timer = setTimeout(
+      async () => {
+        try {
+          const checks = await call({
+            op: 'manifestChecks',
+            yaml,
+            checkMissing,
+          })
+          if (!Array.isArray(checks) || (!checkMissing && !checks.length))
+            throw Error('Could not resolve the manifest targets.')
+          if (active)
+            set({
+              call,
+              yaml,
+              done: checkMissing,
+              checks: [...(current?.checks || []), ...checks],
+            })
+        } catch (error) {
+          if (active) set({ call, yaml, done: true, error: errorText(error) })
+        }
+      },
+      checkMissing ? 0 : 300,
+    )
+    return () => {
+      active = false
+      clearTimeout(timer)
+    }
+  }, [call, yaml, current, blocked])
+  if (!yaml) return ''
+  return current?.error || blocked || (current?.done ? '' : checking)
+}
+
 export function Edit({ call, notify, scope, refresh, initial, close }) {
   const [draft, setDraft] = useState(initial)
+  const blocked = useDraftPermission(
+    call,
+    draft.trim() && draft !== initial ? draft : '',
+  )
   const [review, setReview] = useState(null)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
@@ -663,6 +797,7 @@ export function Edit({ call, notify, scope, refresh, initial, close }) {
     } else close()
   }
   async function submit() {
+    if (blocked || busy) return
     setBusy(true)
     setError('')
     try {
@@ -712,14 +847,18 @@ export function Edit({ call, notify, scope, refresh, initial, close }) {
           {review === null ? 'Cancel' : 'Back to edit'}
         </button>
         <span className="grow" />
-        <button
-          disabled={busy || !draft.trim() || draft === initial || review === ''}
-          className="primary"
-          onClick={submit}
-        >
-          {busy ? <LoaderCircle size={16} /> : null}
-          {review === null ? 'Review diff' : 'Apply changes'}
-        </button>
+        <Permit reason={blocked}>
+          <button
+            disabled={
+              busy || !draft.trim() || draft === initial || review === ''
+            }
+            className="primary"
+            onClick={submit}
+          >
+            {busy ? <LoaderCircle size={16} /> : null}
+            {review === null ? 'Review diff' : 'Apply changes'}
+          </button>
+        </Permit>
       </div>
       {error && (
         <div className="ki-error" role="alert">
@@ -732,27 +871,37 @@ export function Edit({ call, notify, scope, refresh, initial, close }) {
 }
 
 function Manifest(props) {
-  const { tab, call, notify, ask, obj, refresh } = props
+  const { tab, call, notify, ask, obj, refresh, scope } = props
   const editable = tab === 'YAML'
   const [draft, setDraft] = useState(null)
+  const check = inspectorChecks(tab, scope, obj)
   const read = useRead(
     () => call({ op: editable ? 'yaml' : 'describe' }),
     tab,
     notify,
+    0,
+    usePermission(check),
   )
   const text = read.data || ''
   return (
     <>
       <div className="ki-bar">
         {editable && (
-          <button
-            className="primary"
-            disabled={!text}
-            onClick={() => setDraft(text)}
+          <Permit
+            checks={[
+              check,
+              need('patch', scope.kind, scope.namespace, scope.name),
+            ]}
           >
-            <FilePenLine size={15} />
-            Edit
-          </button>
+            <button
+              className="primary"
+              disabled={!text}
+              onClick={() => setDraft(text)}
+            >
+              <FilePenLine size={15} />
+              Edit
+            </button>
+          </Permit>
         )}
         <span className="grow" />
         {standardTools(
@@ -781,7 +930,7 @@ function Manifest(props) {
   )
 }
 
-function Events({ call, notify, ask, obj, pods = [], visit }) {
+function Events({ call, notify, ask, obj, scope, pods = [], visit }) {
   const { uid, namespace } = obj.metadata
   const subjects = new Map([[uid, obj.metadata.name]])
   if (namespace && obj.kind !== 'Pod') {
@@ -801,6 +950,7 @@ function Events({ call, notify, ask, obj, pods = [], visit }) {
     uid + ':' + related,
     notify,
     10000,
+    usePermission(inspectorChecks('Events', scope, obj)),
   )
   const [query, setQuery] = useState(visit?.query || '')
   useEffect(() => {
@@ -903,11 +1053,19 @@ export function revisionDiff(versions) {
     .sort((a, b) => Number(revisionOf(b)) - Number(revisionOf(a)))
   return previous ? diffText(template(previous), template(current)) : ''
 }
-function Revisions({ call, notify, ask, obj, refresh, publish, visit }) {
+function Revisions({ call, notify, ask, obj, scope, refresh, publish, visit }) {
+  const check = inspectorChecks('Revisions', scope, obj)
+  const blocked = usePermission([
+    check,
+    need('get', 'deployments.apps', scope.namespace, scope.name),
+    need('patch', 'deployments.apps', scope.namespace, scope.name),
+  ])
   const read = useRead(
     () => call({ op: 'revisions', uid: obj.metadata.uid }),
     obj.metadata.uid,
     notify,
+    0,
+    usePermission(check),
   )
   const [left, setLeft] = useState(visit?.left || ''),
     [right, setRight] = useState(visit?.right || '')
@@ -947,6 +1105,7 @@ function Revisions({ call, notify, ask, obj, refresh, publish, visit }) {
     </select>
   )
   async function undo() {
+    if (busy || blocked) return
     setBusy(true)
     try {
       const result = await call({
@@ -1005,16 +1164,18 @@ function Revisions({ call, notify, ask, obj, refresh, publish, visit }) {
       <div className="ki-bar">
         <History size={15} />
         <small className="grow">Live revision {current || 'unknown'}</small>
-        <button
-          disabled={!a || revisionOf(a) === current}
-          onClick={() => {
-            setError('')
-            setRollback(revisionOf(a))
-          }}
-        >
-          <RotateCcw size={15} />
-          Roll back{a ? ' to ' + revisionOf(a) : ''}
-        </button>
+        <Permit reason={blocked}>
+          <button
+            disabled={!a || revisionOf(a) === current}
+            onClick={() => {
+              setError('')
+              setRollback(revisionOf(a))
+            }}
+          >
+            <RotateCcw size={15} />
+            Roll back{a ? ' to ' + revisionOf(a) : ''}
+          </button>
+        </Permit>
       </div>
       {rollback && (
         <Sheet
@@ -1034,9 +1195,11 @@ function Revisions({ call, notify, ask, obj, refresh, publish, visit }) {
               Cancel
             </button>
             <span className="grow" />
-            <button className="primary" disabled={busy} onClick={undo}>
-              Roll back
-            </button>
+            <Permit reason={blocked}>
+              <button className="primary" disabled={busy} onClick={undo}>
+                Roll back
+              </button>
+            </Permit>
           </div>
           {error && (
             <div role="alert" className="ki-error">

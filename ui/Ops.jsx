@@ -2,6 +2,14 @@ import { Terminal as XTerm } from '@xterm/xterm'
 import { FitAddon } from '@xterm/addon-fit'
 import '@xterm/xterm/css/xterm.css'
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react'
+import Wave from './Wave.jsx'
+import {
+  Permit,
+  checking,
+  useHelmDriver,
+  usePermission,
+} from './Permissions.jsx'
+import { execChecks, forwardChecks, helmChecks } from './opsPermissions.js'
 import {
   ArrowLeft,
   ArrowRight,
@@ -86,7 +94,7 @@ function splitCommand(value) {
   if (start) parts.push(part)
   return parts
 }
-function Shell({ pod, request, notify, onActive }) {
+function Shell({ pod, request, notify, onActive, checks }) {
   const [shell, select] = useState('sh')
   const [state, change] = useState('idle')
   const host = useRef(null)
@@ -205,27 +213,29 @@ function Shell({ pod, request, notify, onActive }) {
             ))}
           </select>
         </Field>
-        <button
-          style={{ alignSelf: 'end' }}
-          className={active ? '' : 'primary'}
-          disabled={!pod.container}
-          onClick={() => {
-            if (active) running.current?.finish()
-            else {
-              running.current?.dispose()
-              start()
-            }
-          }}
-        >
-          {active ? <Square /> : <Terminal />}
-          {state === 'opening'
-            ? 'Cancel'
-            : active
-              ? 'Disconnect'
-              : state === 'ended'
-                ? 'Reconnect'
-                : 'Connect'}
-        </button>
+        <Permit checks={active ? null : checks}>
+          <button
+            style={{ alignSelf: 'end' }}
+            className={active ? '' : 'primary'}
+            disabled={!pod.container}
+            onClick={() => {
+              if (active) running.current?.finish()
+              else {
+                running.current?.dispose()
+                start()
+              }
+            }}
+          >
+            {active ? <Square /> : <Terminal />}
+            {state === 'opening'
+              ? 'Cancel'
+              : active
+                ? 'Disconnect'
+                : state === 'ended'
+                  ? 'Reconnect'
+                  : 'Connect'}
+          </button>
+        </Permit>
       </div>
       <div className="termframe">
         <div className="terminal-root" ref={host} />
@@ -255,6 +265,8 @@ function Exec({ obj, run, busy, request, notify }) {
   const [output, show] = useState('Output appears here.')
   const [active, onActive] = useState(false)
   const [mode, toggle] = useState('run')
+  const checks = execChecks(obj)
+  const blocked = usePermission(checks)
   const pod = {
     name: obj.metadata.name,
     namespace: obj.metadata.namespace,
@@ -270,14 +282,16 @@ function Exec({ obj, run, busy, request, notify }) {
         >
           Run command
         </button>
-        <button
-          disabled={busy}
-          className={mode === 'terminal' ? 'active' : ''}
-          onClick={() => toggle('terminal')}
-        >
-          <Terminal />
-          Interactive shell
-        </button>
+        <Permit checks={checks}>
+          <button
+            disabled={busy}
+            className={mode === 'terminal' ? 'active' : ''}
+            onClick={() => toggle('terminal')}
+          >
+            <Terminal />
+            Interactive shell
+          </button>
+        </Permit>
       </div>
       <Field title="Container">
         <select
@@ -295,6 +309,7 @@ function Exec({ obj, run, busy, request, notify }) {
           className="opsection"
           onSubmit={(e) => {
             e.preventDefault()
+            if (blocked || busy || !cmd.trim() || !container) return
             run(async () =>
               show(
                 (await request('exec', { ...pod, argv: splitCommand(cmd) })) ||
@@ -310,14 +325,16 @@ function Exec({ obj, run, busy, request, notify }) {
               onChange={(e) => edit(e.target.value)}
             />
           </Field>
-          <button
-            className="primary"
-            style={{ justifySelf: 'start' }}
-            disabled={busy || !cmd.trim() || !container}
-          >
-            <Play />
-            Run in container
-          </button>
+          <Permit checks={checks}>
+            <button
+              className="primary"
+              style={{ justifySelf: 'start' }}
+              disabled={busy || !cmd.trim() || !container}
+            >
+              <Play />
+              Run in container
+            </button>
+          </Permit>
           <pre
             className="opitem"
             style={{ height: 'min(22dvh,185px)', overflow: 'auto' }}
@@ -326,12 +343,14 @@ function Exec({ obj, run, busy, request, notify }) {
           </pre>
         </form>
       ) : (
-        <Shell {...{ request, notify, pod, onActive }} />
+        <Shell {...{ request, notify, pod, onActive, checks }} />
       )}
     </>
   )
 }
 function Forward({ obj, scope, run, busy, request, notify }) {
+  const checks = forwardChecks(obj)
+  const blocked = usePermission(checks)
   const ports = (
     obj?.spec?.ports ||
     obj?.spec?.containers?.flatMap((c) => c.ports || []) ||
@@ -377,6 +396,7 @@ function Forward({ obj, scope, run, busy, request, notify }) {
           className="opsection"
           onSubmit={(e) => {
             e.preventDefault()
+            if (blocked || busy || !remote) return
             run(async () => {
               const port = await request('forward', {
                 name: obj.metadata.name,
@@ -420,14 +440,16 @@ function Forward({ obj, scope, run, busy, request, notify }) {
               </datalist>
             </Field>
           </div>
-          <button
-            className="primary"
-            disabled={busy || !remote}
-            style={{ justifySelf: 'start' }}
-          >
-            <ArrowRight />
-            Forward port
-          </button>
+          <Permit checks={checks}>
+            <button
+              className="primary"
+              disabled={busy || !remote}
+              style={{ justifySelf: 'start' }}
+            >
+              <ArrowRight />
+              Forward port
+            </button>
+          </Permit>
         </form>
       )}
       <small>Active on this Orca host</small>
@@ -460,11 +482,22 @@ function Forward({ obj, scope, run, busy, request, notify }) {
   )
 }
 function Helm({ run, busy, request, scope, refresh, scroll }) {
+  const driver = useHelmDriver()
   const [page, go] = useState('releases')
   const [rows, setRows] = useState([])
   const [draft, set] = useState({})
   const [confirm, check] = useState(null)
   const [loaded, ready] = useState(false)
+  const listChecks = helmChecks(driver, 'releases', scope.namespace)
+  const listBlocked = usePermission(listChecks)
+  const releaseChecks = (op, data) =>
+    helmChecks(driver, op, data.releaseNs, data.release, data.revision)
+  const draftChecks = confirm
+    ? releaseChecks(confirm.op, confirm.data)
+    : ['install', 'upgrade'].includes(page)
+      ? releaseChecks(page, draft)
+      : null
+  const draftBlocked = usePermission(draftChecks)
   const scrollByPage = useRef(new Map())
   const currentPage = confirm ? 'confirm' : page
   useLayoutEffect(() => {
@@ -482,8 +515,9 @@ function Helm({ run, busy, request, scope, refresh, scroll }) {
     go(p)
   }
   useEffect(() => {
-    run(() => load('releases'))
-  }, [scope.context, scope.namespace])
+    if (!loaded && page === 'releases' && !listBlocked)
+      run(() => load('releases'))
+  }, [scope.context, scope.namespace, page, loaded, listBlocked])
   const reload = (p) => run(() => load(p))
   const repos = ['repos', 'repoAdd'].includes(page)
   const parent = repos ? 'repos' : 'releases'
@@ -492,7 +526,12 @@ function Helm({ run, busy, request, scope, refresh, scroll }) {
     run(async () => {
       await request(op, data)
       check(null)
-      await load(parent)
+      if (repos || !listBlocked) await load(parent)
+      else {
+        setRows([])
+        ready(false)
+        go(parent)
+      }
       if (!repos) refresh?.()
     }, message)
   const field = (k, title, ph = '', required = true) => (
@@ -511,7 +550,11 @@ function Helm({ run, busy, request, scope, refresh, scroll }) {
   }
   const open = (r, p) =>
     run(async () => {
-      const d = { release: r.name, releaseNs: r.namespace }
+      const d = {
+        release: r.name,
+        releaseNs: r.namespace,
+        revision: r.revision,
+      }
       if (p === 'history') d.history = await request('history', d)
       if (p === 'values') d.values = await request('values', d)
       set(d)
@@ -525,13 +568,15 @@ function Helm({ run, busy, request, scope, refresh, scroll }) {
           <button disabled={busy} onClick={() => check(null)}>
             Cancel
           </button>
-          <button
-            disabled={busy}
-            className="danger"
-            onClick={() => change(confirm.op, confirm.data, confirm.message)}
-          >
-            {confirm.verb}
-          </button>
+          <Permit checks={draftChecks}>
+            <button
+              disabled={busy}
+              className="danger"
+              onClick={() => change(confirm.op, confirm.data, confirm.message)}
+            >
+              {confirm.verb}
+            </button>
+          </Permit>
         </div>
       </div>
     )
@@ -540,13 +585,15 @@ function Helm({ run, busy, request, scope, refresh, scroll }) {
       <div className="row">
         {listing ? (
           <>
-            <button
-              className={repos ? '' : 'active'}
-              disabled={busy}
-              onClick={() => reload('releases')}
-            >
-              Releases
-            </button>
+            <Permit checks={listChecks}>
+              <button
+                className={repos ? '' : 'active'}
+                disabled={busy}
+                onClick={() => reload('releases')}
+              >
+                Releases
+              </button>
+            </Permit>
             <button
               className={repos ? 'active' : ''}
               disabled={busy}
@@ -555,18 +602,28 @@ function Helm({ run, busy, request, scope, refresh, scroll }) {
               Repositories
             </button>
             <span className="grow" />
-            <button
-              className="bare"
-              disabled={busy}
-              aria-label="Refresh list"
-              onClick={() => reload(parent)}
+            <Permit checks={repos ? null : listChecks}>
+              <button
+                className="bare"
+                disabled={busy}
+                aria-label="Refresh list"
+                onClick={() => reload(parent)}
+              >
+                <RefreshCw />
+              </button>
+            </Permit>
+            <Permit
+              checks={
+                repos || !scope.namespace
+                  ? null
+                  : helmChecks(driver, 'install', scope.namespace)
+              }
             >
-              <RefreshCw />
-            </button>
-            <button className="primary" disabled={busy} onClick={create}>
-              <Plus />
-              {repos ? 'Add repo' : 'Install'}
-            </button>
+              <button className="primary" disabled={busy} onClick={create}>
+                <Plus />
+                {repos ? 'Add repo' : 'Install'}
+              </button>
+            </Permit>
           </>
         ) : (
           <>
@@ -593,14 +650,26 @@ function Helm({ run, busy, request, scope, refresh, scroll }) {
               Update indexes
             </button>
           )}
-          {!rows.length && (
-            <small>
-              {loaded
-                ? 'No ' + (repos ? 'repositories' : 'releases') + ' found.'
-                : busy
-                  ? 'Loading Helm… First use downloads and verifies Helm from get.helm.sh.'
-                  : 'Use refresh to retry.'}
-            </small>
+          {!rows.length && !repos && (listBlocked === checking || busy) ? (
+            <Wave
+              compact
+              label={
+                listBlocked === checking
+                  ? 'Checking Helm permissions'
+                  : 'Loading Helm releases'
+              }
+            />
+          ) : (
+            !rows.length && (
+              <small>
+                {(!repos && listBlocked) ||
+                  (loaded
+                    ? 'No ' + (repos ? 'repositories' : 'releases') + ' found.'
+                    : busy
+                      ? 'Loading Helm… First use downloads and verifies Helm from get.helm.sh.'
+                      : 'Use refresh to retry.')}
+              </small>
+            )
           )}
           {rows.map((r) => (
             <div className="opitem" key={(r.namespace || '') + '/' + r.name}>
@@ -636,26 +705,53 @@ function Helm({ run, busy, request, scope, refresh, scroll }) {
               {!repos && (
                 <div className="row" style={{ marginTop: 10 }}>
                   {['history', 'values', 'upgrade'].map((p) => (
-                    <button key={p} disabled={busy} onClick={() => open(r, p)}>
-                      {p[0].toUpperCase() + p.slice(1)}
-                    </button>
+                    <Permit
+                      key={p}
+                      lazy={rows.length > 20}
+                      checks={helmChecks(
+                        driver,
+                        p,
+                        r.namespace,
+                        r.name,
+                        r.revision,
+                      )}
+                    >
+                      <button disabled={busy} onClick={() => open(r, p)}>
+                        {p[0].toUpperCase() + p.slice(1)}
+                      </button>
+                    </Permit>
                   ))}
-                  <button
-                    className="danger bare"
-                    disabled={busy}
-                    onClick={() =>
-                      check({
-                        title:
-                          'Uninstall ' + r.name + ' in ' + r.namespace + '?',
-                        op: 'uninstall',
-                        data: { release: r.name, releaseNs: r.namespace },
-                        verb: 'Uninstall',
-                        message: 'Release uninstalled.',
-                      })
-                    }
+                  <Permit
+                    lazy={rows.length > 20}
+                    checks={helmChecks(
+                      driver,
+                      'uninstall',
+                      r.namespace,
+                      r.name,
+                      r.revision,
+                    )}
                   >
-                    Uninstall
-                  </button>
+                    <button
+                      className="danger bare"
+                      disabled={busy}
+                      onClick={() =>
+                        check({
+                          title:
+                            'Uninstall ' + r.name + ' in ' + r.namespace + '?',
+                          op: 'uninstall',
+                          data: {
+                            release: r.name,
+                            releaseNs: r.namespace,
+                            revision: r.revision,
+                          },
+                          verb: 'Uninstall',
+                          message: 'Release uninstalled.',
+                        })
+                      }
+                    >
+                      Uninstall
+                    </button>
+                  </Permit>
                 </div>
               )}
             </div>
@@ -675,30 +771,41 @@ function Helm({ run, busy, request, scope, refresh, scroll }) {
                 </small>
               </div>
               {i > 0 && (
-                <button
-                  disabled={busy}
-                  onClick={() =>
-                    check({
-                      title:
-                        'Restore ' +
-                        draft.release +
-                        ' revision ' +
-                        r.revision +
-                        '?',
-                      op: 'rollback',
-                      data: {
-                        release: draft.release,
-                        releaseNs: draft.releaseNs,
-                        revision: r.revision,
-                      },
-                      verb: 'Roll back',
-                      message: 'Rollback requested.',
-                    })
-                  }
+                <Permit
+                  lazy={draft.history.length > 20}
+                  checks={helmChecks(
+                    driver,
+                    'rollback',
+                    draft.releaseNs,
+                    draft.release,
+                    r.revision,
+                  )}
                 >
-                  <RotateCcw />
-                  Roll back
-                </button>
+                  <button
+                    disabled={busy}
+                    onClick={() =>
+                      check({
+                        title:
+                          'Restore ' +
+                          draft.release +
+                          ' revision ' +
+                          r.revision +
+                          '?',
+                        op: 'rollback',
+                        data: {
+                          release: draft.release,
+                          releaseNs: draft.releaseNs,
+                          revision: r.revision,
+                        },
+                        verb: 'Roll back',
+                        message: 'Rollback requested.',
+                      })
+                    }
+                  >
+                    <RotateCcw />
+                    Roll back
+                  </button>
+                </Permit>
               )}
             </div>
           ))}
@@ -712,6 +819,7 @@ function Helm({ run, busy, request, scope, refresh, scroll }) {
           className="opsection"
           onSubmit={(e) => {
             e.preventDefault()
+            if (draftBlocked || busy) return
             change(
               page,
               draft,
@@ -754,17 +862,19 @@ function Helm({ run, busy, request, scope, refresh, scroll }) {
               </Field>
             </>
           )}
-          <button
-            className="primary"
-            style={{ justifySelf: 'start' }}
-            disabled={busy}
-          >
-            {repos
-              ? 'Add repository'
-              : page === 'install'
-                ? 'Install'
-                : 'Upgrade'}
-          </button>
+          <Permit checks={draftChecks}>
+            <button
+              className="primary"
+              style={{ justifySelf: 'start' }}
+              disabled={busy}
+            >
+              {repos
+                ? 'Add repository'
+                : page === 'install'
+                  ? 'Install'
+                  : 'Upgrade'}
+            </button>
+          </Permit>
         </form>
       )}
     </>

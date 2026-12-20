@@ -30,6 +30,30 @@ A self-contained config with a bearer token or client certificate works directly
 
 Live CPU and memory samples in Overview use the Kubernetes Metrics API. The timeline can also query a metrics store. Keel works without either source and never deploys monitoring on connection.
 
+## Permissions and contexts
+
+A single kubeconfig can hold several contexts, even different users for the same cluster. **Cluster context** switches the panel to the selected credentials and their default namespace. If your user cannot list namespaces, use **Namespace → Enter name…** to open one you can access. Switching contexts discards the previous permission decisions. [MCP agents can select another context in the same file](#agents-and-mcp).
+
+Keel asks the [Kubernetes authorizer](https://kubernetes.io/docs/reference/access-authn-authz/authorization/#checking-api-access) about an action with a `SelfSubjectAccessReview`. Hover over a disabled control or focus it with the keyboard to see the missing permission. For example, a user who can patch `deployments/scale` may still be unable to patch the Deployment itself. **Cluster tools → Permissions** checks a particular verb, resource, name and subresource.
+
+These are example grants for one namespace. The viewer can read workloads, events and Pod logs. The scaler has those same grants plus permission to scale Deployments. The administrator has full cluster access. A context's name gives it no special rights.
+
+| Action | Viewer | Scaler | Cluster admin |
+| --- | :---: | :---: | :---: |
+| Browse workloads, events and live workload YAML | ✅ | ✅ | ✅ |
+| Read Pod logs and compare Deployment revisions | ✅ | ✅ | ✅ |
+| Scale a Deployment | ❌ | ✅ | ✅ |
+| Restart, roll back or delete a Deployment | ❌ | ❌ | ✅ |
+| Apply workload YAML or start a Job | ❌ | ❌ | ✅ |
+| Open a Pod terminal or forward a port | ❌ | ❌ | ✅ |
+| Read Secrets or modify configuration | ❌ | ❌ | ✅ |
+| Manage Helm releases in the default Secret store | ❌ | ❌ | ✅ |
+| Cordon or drain nodes, or install monitoring | ❌ | ❌ | ✅ |
+
+Keel checks the actual identity and target, including named grants, cluster scope, custom resources and subresources. It shares matching checks within the current context and refreshes active decisions every minute. Use **Refresh** to recheck sooner. If Keel cannot verify a permission, the affected control stays disabled and explains why. The identity needs `create` on `selfsubjectaccessreviews.authorization.k8s.io` for automatic checks.
+
+You can open the blank manifest editor before a target is known. Keel checks every document against discovery, including its namespace and name, before enabling **Review diff**. Existing targets require `get` and `patch`. New targets also require `create`. Helm checks release storage for the selected action. Monitoring setup also checks the resources in its rendered plan. Kubernetes makes the final decision on each request. A changed grant, admission rule, or chart-specific resource or hook can still prevent an operation.
+
 ## Investigate and act
 
 - **Browse** by context, namespace or resource kind, including discovered custom resources. Filter with `/` or `Cmd/Ctrl+K`. Use **Needs attention** for unhealthy or pending objects. The arrow or `Alt+Left` returns to the previous selection.
@@ -94,7 +118,9 @@ Keel checks archive digests for the eight charts from [Kubernetes](https://kuber
 
 Keel contributes **keel-kubernetes** under **Settings → MCP servers → From plugins**. Choose which agents and workspaces should have these tools. On macOS and Linux, the built-in `sh` launches the packaged stdio server with Orca's Node runtime. The MCP launcher requires a POSIX shell. There is no HTTP listener, npm download or separate daemon for MCP.
 
-The worker saves its runtime location and panel selection under `~/.config/keel/` for the same OS user. The selected kubeconfig paths resolve on the worker, including default paths. The server binds to that profile, context and file metadata. A remote VM has its own home directory. When several profiles exist, the launcher needs the matching `ORCA_USER_DATA_PATH`.
+The worker saves its runtime location and panel selection under `~/.config/keel/` for the same OS user. The selected kubeconfig paths resolve on the worker, including default paths. The server detects changes to that profile, the panel context and file metadata. A remote VM has its own home directory. When several profiles exist, the launcher needs the matching `ORCA_USER_DATA_PATH`.
+
+**MCP can use any context in the loaded kubeconfig.** A read-only selection in the panel does not restrict an agent to that identity. An agent can pass a different context to a tool and use its credentials, including administrator credentials. To keep Keel MCP read-only, load only files whose contexts all have read-only access. [Issue #1](https://github.com/eldridgeh/keel/issues/1) tracks restricting MCP to the panel selection.
 
 - `keel_selection` returns the view, resource UID, stale or loading state, and available focus details such as a Pod, container, time range, incident or telemetry endpoint. After a target change, read it again and confirm the intended context. `keel_contexts` lists available contexts without credentials.
 - `keel_list` accepts `pageSize` from 1 to 500 and an opaque `continueToken`. Use the same scope, filters and size for the next page. Omitting the page size returns the complete array.
@@ -148,6 +174,6 @@ orca plugin release-entry .
 
 ## Publishing
 
-The community directory indexes a public repository with the `orca-plugin` topic and a version tag matching the manifest. This version corresponds to `v1.2.1`. See [Orca's listing requirements](https://orca.dev/plugins/add) and [Keel's listing status](https://orca.dev/plugins/eldridgeh/keel).
+The community directory indexes a public repository with the `orca-plugin` topic and a version tag matching the manifest. This version corresponds to `v1.3.0`. See [Orca's listing requirements](https://orca.dev/plugins/add) and [Keel's listing status](https://orca.dev/plugins/eldridgeh/keel).
 
 [Apache License 2.0](LICENSE)

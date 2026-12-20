@@ -20,7 +20,8 @@ import {
   ShieldCheck,
   SquareStack,
 } from 'lucide-react'
-import Pipeline from './Pipeline.jsx'
+import Pipeline, { chartReviewChecks, installChecks } from './Pipeline.jsx'
+import { Permit, useHelmDriver, usePermission } from './Permissions.jsx'
 import Wave from './Wave.jsx'
 import './Monitor.css'
 
@@ -46,6 +47,7 @@ const labels = {
 
 export default function Monitor({
   scope,
+  resources,
   call,
   notify,
   refresh,
@@ -87,6 +89,9 @@ export default function Monitor({
     selected?.chart &&
     selected.status === 'missing' &&
     !installed.includes(selected.id)
+  const driver = useHelmDriver()
+  const previewChecks = canInstall ? chartReviewChecks(driver) : null
+  const previewBlocked = usePermission(previewChecks)
   const missing = (c) =>
     c.chart && c.status === 'missing' && !installed.includes(c.id)
   const status = (c) =>
@@ -199,7 +204,7 @@ export default function Monitor({
   if (pipeline)
     return (
       <Pipeline
-        {...{ scope, call, notify, refresh, saved, publish }}
+        {...{ scope, resources, call, notify, refresh, saved, publish }}
         close={() => {
           setPipeline(false)
           reload()
@@ -332,7 +337,7 @@ export default function Monitor({
                       inert={!!busy}
                       onSubmit={(e) => {
                         e.preventDefault()
-                        preview()
+                        if (!previewBlocked) preview()
                       }}
                     >
                       <div className="km-pair">
@@ -469,25 +474,34 @@ export default function Monitor({
           </button>
         ) : canInstall ? (
           plan ? (
-            <button
-              type="button"
-              className="primary"
-              disabled={!!busy}
-              onClick={install}
+            <Permit
+              checks={[
+                ...previewChecks,
+                ...installChecks(driver, plan, resources),
+              ]}
             >
-              <Download size={15} />
-              Install chart
-            </button>
+              <button
+                type="button"
+                className="primary"
+                disabled={!!busy}
+                onClick={install}
+              >
+                <Download size={15} />
+                Install chart
+              </button>
+            </Permit>
           ) : (
-            <button
-              type="submit"
-              form="km-chart"
-              className="primary"
-              disabled={!!busy}
-            >
-              Review changes
-              <ArrowRight size={15} />
-            </button>
+            <Permit checks={previewChecks}>
+              <button
+                type="submit"
+                form="km-chart"
+                className="primary"
+                disabled={!!busy}
+              >
+                Review changes
+                <ArrowRight size={15} />
+              </button>
+            </Permit>
           )
         ) : null}
       </footer>

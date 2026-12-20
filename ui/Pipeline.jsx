@@ -1,6 +1,16 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import Wave from './Wave.jsx'
 import {
+  anyOf,
+  checking,
+  need,
+  Permit,
+  useHelmDriver,
+  usePermission,
+} from './Permissions.jsx'
+import { helmChecks } from './opsPermissions.js'
+import { basics } from './model.js'
+import {
   Activity,
   ArrowLeft,
   ArrowRight,
@@ -31,7 +41,125 @@ const stateNames = {
   repair: 'Repair',
 }
 
-function Settings({ draft, edit, preview, verify, resume, busy }) {
+const rbac = '.rbac.authorization.k8s.io'
+
+// Rendering runs discovery across namespaces to avoid duplicate releases.
+// The catalog and ingestion checks return partial results, so keep them
+// available even if a particular discovery probe is denied.
+export function chartReviewChecks(driver) {
+  return [
+    ...helmChecks(driver, 'releases', ''),
+    need('list', 'services'),
+    ...['deployments.apps', 'daemonsets.apps', 'statefulsets.apps'].map(
+      (kind) => need('list', kind),
+    ),
+  ]
+}
+
+function pipelineReviewChecks(driver, { namespace, webhookSecret }) {
+  // The preview checks ownership of every object it will reconcile.
+  return [
+    ...helmChecks(driver, 'releases', ''),
+    need('list', 'services'),
+    need('get', 'namespaces', '', namespace),
+    webhookSecret && need('get', 'secrets', namespace, webhookSecret),
+    need('get', 'configmaps', namespace, 'keel-pipeline'),
+    need('get', 'serviceaccounts', namespace, 'keel-vmagent'),
+    need('get', 'clusterroles' + rbac, '', 'keel-vmagent'),
+    need('get', 'clusterrolebindings' + rbac, '', 'keel-vmagent'),
+    ...['keel-vmagent', 'keel-vmalert', 'keel-otel'].flatMap((name) => [
+      need('get', 'configmaps', namespace, name),
+      need('get', 'services', namespace, name),
+      need(
+        'get',
+        name === 'keel-otel' ? 'daemonsets.apps' : 'deployments.apps',
+        namespace,
+        name,
+      ),
+    ]),
+  ]
+}
+
+const fallbackTypes = [
+  ...basics,
+  { kind: 'ClusterRole', resource: 'clusterroles' + rbac, namespaced: false },
+  {
+    kind: 'ClusterRoleBinding',
+    resource: 'clusterrolebindings' + rbac,
+    namespaced: false,
+  },
+  { kind: 'ServiceAccount', resource: 'serviceaccounts', namespaced: true },
+]
+
+// Check the actual render. Reused releases need no Helm writes. Repairs
+// may create missing chart resources or patch existing ones. Kubernetes
+// still decides hook permissions, RBAC escalation and admission at runtime.
+export function installChecks(driver, plan, resources = []) {
+  if (!plan) return []
+  const { namespace, createNamespace, components = [plan] } = plan
+  const types = [...resources, ...fallbackTypes]
+  const checks = []
+  if (createNamespace) checks.push(need('create', 'namespaces'))
+  for (const item of components) {
+    if (item.action === 'reuse') continue
+    checks.push(
+      ...helmChecks(
+        driver,
+        item.action === 'repair' ? 'upgrade' : 'install',
+        namespace,
+        item.release,
+        item.revision,
+      ),
+    )
+  }
+  for (const item of plan.resources) {
+    const group = item.apiVersion?.includes('/')
+      ? item.apiVersion.split('/')[0]
+      : ''
+    const type = types.find(
+      (t) =>
+        t.kind === item.kind &&
+        (!item.apiVersion ||
+          t.resource.split('.').slice(1).join('.') === group),
+    )
+    if (!type) {
+      checks.push({
+        unresolved:
+          'Cannot check ' +
+          item.kind +
+          ' “' +
+          item.name +
+          '” until Kubernetes discovery reports this resource.',
+      })
+      continue
+    }
+    const kind = type.resource
+    const ns = type.namespaced ? item.namespace || namespace : ''
+    const create = need('create', kind, ns)
+    const patch = need('patch', kind, ns, item.name)
+    if (item.action === 'create') {
+      checks.push(create)
+      continue
+    }
+    checks.push(need('get', kind, ns, item.name))
+    if (item.action === 'patch') checks.push(patch)
+    else if (item.action === 'applyNew')
+      checks.push(patch, need('create', kind, ns, item.name))
+    else if (item.action === 'repair') checks.push(anyOf(patch, create))
+    else checks.push(create)
+  }
+  return checks
+}
+
+function Settings({
+  draft,
+  edit,
+  preview,
+  verify,
+  verifyChecks,
+  resume,
+  busy,
+}) {
   const update = (patch) => edit({ ...draft, ...patch })
   return (
     <div className="km-columns">
@@ -97,10 +225,12 @@ function Settings({ draft, edit, preview, verify, resume, busy }) {
           Remove Keel’s webhook
         </label>
         <div className="km-inline">
-          <button type="button" onClick={verify}>
-            <RefreshCw size={14} />
-            Check ingestion
-          </button>
+          <Permit checks={verifyChecks}>
+            <button type="button" onClick={verify}>
+              <RefreshCw size={14} />
+              Check ingestion
+            </button>
+          </Permit>
           <button type="button" onClick={() => resume(false)}>
             <History size={14} />
             View last run
@@ -273,6 +403,7 @@ function Inventory({ resources, components }) {
 
 export default function Pipeline({
   scope,
+  resources,
   call,
   notify,
   refresh,
@@ -326,6 +457,33 @@ export default function Pipeline({
         ? { webhookSecret: draft.webhookSecret }
         : {}),
   }
+  const driver = useHelmDriver()
+  const verifyChecks = need(
+    'get',
+    'configmaps',
+    draft.namespace,
+    'keel-pipeline',
+  )
+  // Avoid reviewing the entire inventory for each character typed.
+  // Never use permission decisions for a previous destination while editing.
+  const targetKey = JSON.stringify([request.namespace, request.webhookSecret])
+  const [settled, setSettled] = useState(targetKey)
+  useEffect(() => {
+    if (settled === targetKey) return
+    const timer = setTimeout(() => setSettled(targetKey), 250)
+    return () => clearTimeout(timer)
+  }, [targetKey, settled])
+  const previewChecks =
+    targetKey === settled
+      ? pipelineReviewChecks(driver, request)
+      : [{ unresolved: checking }]
+  const previewBlocked = usePermission(
+    settings || partial ? previewChecks : null,
+  )
+  const applyChecks =
+    page === 'review'
+      ? [...previewChecks, ...installChecks(driver, plan, resources)]
+      : []
 
   function navigate(next, restore = false) {
     positions.current[page] = region.current.scrollTop
@@ -440,13 +598,15 @@ export default function Pipeline({
     return () => clearTimeout(timer)
   }, [result, running, paused])
 
-  const preview = () =>
-    task('Rendering plan', async () => {
+  const preview = () => {
+    if (previewBlocked) return
+    return task('Rendering plan', async () => {
       const plan = await call({ op: 'pipeline.preview', ...request })
       if (!alive.current) return
       review(plan)
       navigate('review')
     })
+  }
   const install = () =>
     task('Starting setup', async () => {
       targets.set(key, draft.namespace)
@@ -491,7 +651,7 @@ export default function Pipeline({
         <div key={page} className="km-page">
           {settings ? (
             <Settings
-              {...{ draft, edit, preview, verify, resume }}
+              {...{ draft, edit, preview, verify, verifyChecks, resume }}
               busy={!!busy}
             />
           ) : running ? (
@@ -569,32 +729,40 @@ export default function Pipeline({
           {settings || running || inventory ? 'Back' : 'Edit'}
         </button>
         {settings ? (
-          <button
-            type="submit"
-            form="km-setup"
-            className="primary"
-            disabled={!!busy}
-          >
-            Review changes
-            <ArrowRight size={15} />
-          </button>
+          <Permit checks={previewChecks}>
+            <button
+              type="submit"
+              form="km-setup"
+              className="primary"
+              disabled={!!busy}
+            >
+              Review changes
+              <ArrowRight size={15} />
+            </button>
+          </Permit>
         ) : running ? (
           paused && <button onClick={() => pause(false)}>Check progress</button>
         ) : inventory ? null : partial ? (
-          <button className="primary" disabled={!!busy} onClick={preview}>
-            Review again
-            <ArrowRight size={15} />
-          </button>
+          <Permit checks={previewChecks}>
+            <button className="primary" disabled={!!busy} onClick={preview}>
+              Review again
+              <ArrowRight size={15} />
+            </button>
+          </Permit>
         ) : details ? (
-          <button disabled={!!busy} onClick={verify}>
-            <RefreshCw size={15} />
-            Check ingestion
-          </button>
+          <Permit checks={verifyChecks}>
+            <button disabled={!!busy} onClick={verify}>
+              <RefreshCw size={15} />
+              Check ingestion
+            </button>
+          </Permit>
         ) : (
-          <button className="primary" disabled={!!busy} onClick={install}>
-            <Download size={15} />
-            Install monitoring
-          </button>
+          <Permit checks={applyChecks}>
+            <button className="primary" disabled={!!busy} onClick={install}>
+              <Download size={15} />
+              Install monitoring
+            </button>
+          </Permit>
         )}
       </footer>
     </div>

@@ -546,7 +546,23 @@ export function installFixture() {
       case 'send':
         return 'Sent to Orca'
       case 'contexts':
-        return { contexts, current: 'atlas-prod' }
+        return {
+          contexts,
+          current: 'atlas-prod',
+          binding: 'test-binding',
+          helmDriver: 'secret',
+        }
+      case 'access.check':
+        return { allowed: true }
+      case 'manifestChecks':
+        return a.checkMissing
+          ? []
+          : ['get', 'patch'].map((verb) => ({
+              verb,
+              kind: a.kind,
+              namespace: a.namespace,
+              name: a.name,
+            }))
       case 'namespaces':
         return namespaceNames
       case 'resources':
@@ -797,4 +813,9 @@ export function installFixture() {
       request: async (key, a) => structuredClone(await request(key, a)),
     },
   }
+}
+
+export async function allowReview({ op }) {
+  if (op !== 'access.check') throw Error('Unexpected permission request ' + op)
+  return { allowed: true }
 }

@@ -32,6 +32,7 @@ import {
   X,
 } from 'lucide-react'
 import Wave from './Wave.jsx'
+import { anyOf, checking, need, Permit, usePermission } from './Permissions.jsx'
 import './Telemetry.css'
 
 const when = (t) =>
@@ -142,9 +143,35 @@ function Scroll({ children }) {
   )
 }
 
+// Keep the Service's namespace separate from the workload's namespace.
+// Explicit endpoints can use GET or a metadata.name-filtered LIST. Custom
+// Services may advertise TLS on a nonstandard port unknown until discovery.
+function serviceChecks(source, endpoint, namespace, verb = 'get') {
+  const match = /^([a-z0-9-]+)\/([a-z0-9-]+):(\d+)$/.exec(endpoint || '')
+  if (!match)
+    return namespace
+      ? anyOf(need('list', 'services'), need('list', 'services', namespace))
+      : need('list', 'services')
+  const [, ns, name, port] = match
+  const target = source?.proxyNames?.[endpoint]
+  const proxy = (id) => need(verb, 'services', ns, id, 'proxy')
+  const plain = name + ':' + port
+  const tls = 'https:' + plain
+  return [
+    anyOf(
+      need('get', 'services', ns, name),
+      need('list', 'services', ns, name),
+    ),
+    target || +port === 443
+      ? proxy(target || tls)
+      : anyOf(proxy(plain), proxy(tls)),
+  ]
+}
+
 // Preserve the last good snapshot only for the exact same request. Never
 // label a previous endpoint or time range as the current selection.
-function useReport(call, args, key = 'report') {
+function useReport(call, args, checks = null, key = 'report') {
+  const blocked = usePermission(checks)
   const signature = JSON.stringify(args)
   const [state, set] = useSaved(key, initial)
   const restored = useRef(state.key === signature && !state.pending)
@@ -152,7 +179,7 @@ function useReport(call, args, key = 'report') {
   const invoke = useRef(call)
   invoke.current = call
   useEffect(() => {
-    if (!args) return
+    if (!args || blocked) return
     if (restored.current) {
       restored.current = false
       return
@@ -178,10 +205,18 @@ function useReport(call, args, key = 'report') {
     return () => {
       active = false
     }
-  }, [signature, version])
+  }, [signature, version, blocked])
   return {
-    ...(state.key === signature ? state : initial),
-    reload: () => bump((n) => n + 1),
+    ...(blocked && blocked !== checking
+      ? { error: blocked, pending: false }
+      : state.key === signature
+        ? state
+        : initial),
+    checks,
+    blocked,
+    reload: () => {
+      if (!blocked) bump((n) => n + 1)
+    },
   }
 }
 
@@ -247,15 +282,17 @@ function Status({ report, children }) {
             : 'No snapshot'}
       </span>
       {children}
-      <button
-        aria-label="Refresh data"
-        title="Refresh data"
-        className="bare"
-        disabled={pending}
-        onClick={reload}
-      >
-        <RefreshCw size={16} className={pending ? 'kt-spin' : ''} />
-      </button>
+      <Permit checks={report.checks}>
+        <button
+          aria-label="Refresh data"
+          title="Refresh data"
+          className="bare"
+          disabled={pending}
+          onClick={reload}
+        >
+          <RefreshCw size={16} className={pending ? 'kt-spin' : ''} />
+        </button>
+      </Permit>
       {show && (
         <Layer title="Coverage and errors" close={() => set(false)}>
           {warnings.map((w, i) => (
@@ -277,7 +314,9 @@ function Results({ report, children }) {
         <>
           <TriangleAlert className="gold" />
           <p>{report.error}</p>
-          <button onClick={report.reload}>Retry</button>
+          <Permit checks={report.checks}>
+            <button onClick={report.reload}>Retry</button>
+          </Permit>
         </>
       )}
     </div>
@@ -304,6 +343,11 @@ function Endpoint({ source, value, set, custom = false, metrics }) {
   const [edit, change] = useState(null)
   const [store, choose] = useState('')
   const selected = value || source?.endpoint || ''
+  const checks =
+    edit?.trim() && /^[a-z0-9-]+\/[a-z0-9-]+:\d+$/.test(edit.trim())
+      ? serviceChecks(source, edit.trim())
+      : null
+  const blocked = usePermission(checks)
   if (custom)
     return (
       <>
@@ -326,6 +370,7 @@ function Endpoint({ source, value, set, custom = false, metrics }) {
               className="kt-edit"
               onSubmit={(e) => {
                 e.preventDefault()
+                if (blocked) return
                 if (metrics)
                   set(
                     edit.trim() ? { source: store, endpoint: edit.trim() } : {},
@@ -383,7 +428,9 @@ function Endpoint({ source, value, set, custom = false, metrics }) {
                 <button type="button" onClick={() => change('')}>
                   Reset
                 </button>
-                <button className="primary">Use endpoint</button>
+                <Permit checks={checks}>
+                  <button className="primary">Use endpoint</button>
+                </Permit>
               </div>
             </form>
           </Layer>
@@ -434,6 +481,7 @@ function Evidence({ ask, value }) {
 }
 
 function Samples({ source, call, nodes, close }) {
+  const { namespace } = React.useContext(View)
   const [filter, setFilter] = useState(''),
     [query, setQuery] = useState('')
   const [endpoint, set] = useState(source.endpoint),
@@ -442,6 +490,20 @@ function Samples({ source, call, nodes, close }) {
   const server = source.id === 'metricsServer',
     kubelet = source.id === 'kubelet'
   const [pods, view] = useState(true)
+  const podMetrics = need('list', 'pods.metrics.k8s.io', namespace)
+  const nodeMetrics = need('list', 'nodes.metrics.k8s.io')
+  const podReason = usePermission(server ? podMetrics : null)
+  const nodeReason = usePermission(server ? nodeMetrics : null)
+  const checks = server
+    ? pods
+      ? podMetrics
+      : nodeMetrics
+    : kubelet
+      ? [
+          !node && need('list', 'nodes'),
+          need('get', 'nodes', '', node || nodes[0], 'proxy'),
+        ]
+      : serviceChecks(source, endpoint, namespace)
   const report = useReport(
     call,
     server
@@ -454,6 +516,7 @@ function Samples({ source, call, nodes, close }) {
           node,
           limit: 250,
         },
+    checks,
   )
   const lines = server
     ? (report.data || [])
@@ -480,6 +543,7 @@ function Samples({ source, call, nodes, close }) {
           className="kt-tools"
           onSubmit={(e) => {
             e.preventDefault()
+            if (report.blocked) return
             if (query === filter) report.reload()
             else setQuery(filter)
           }}
@@ -490,8 +554,12 @@ function Samples({ source, call, nodes, close }) {
               value={pods ? 'pods' : 'nodes'}
               onChange={(e) => view(e.target.value === 'pods')}
             >
-              <option value="pods">Pods</option>
-              <option value="nodes">Nodes</option>
+              <option value="pods" disabled={!!podReason} title={podReason}>
+                Pods
+              </option>
+              <option value="nodes" disabled={!!nodeReason} title={nodeReason}>
+                Nodes
+              </option>
             </select>
           )}
           {kubelet ? (
@@ -524,7 +592,9 @@ function Samples({ source, call, nodes, close }) {
             set={setFilter}
             placeholder="Filter samples"
           />
-          <button>Filter</button>
+          <Permit checks={checks}>
+            <button>Filter</button>
+          </Permit>
         </form>
         <div className="kt-scroll">
           <Results report={report}>
@@ -917,14 +987,19 @@ function Query({
   const [query, run] = useSaved('query', Object.values(examples)[0]),
     [draft, edit] = useSaved('draft', query)
   const [entry, show] = useSaved('entry', null)
-  const report = useReport(call, {
-    op: logs ? 'telemetry.logs' : 'telemetry.range',
-    query,
-    minutes,
-    source,
-    endpoint: endpoint || service?.endpoint || '',
-    limit: 200,
-  })
+  const selectedEndpoint = endpoint || service?.endpoint || ''
+  const report = useReport(
+    call,
+    {
+      op: logs ? 'telemetry.logs' : 'telemetry.range',
+      query,
+      minutes,
+      source,
+      endpoint: selectedEndpoint,
+      limit: 200,
+    },
+    serviceChecks(service, selectedEndpoint, ns),
+  )
   const evidence = {
     source,
     minutes,
@@ -941,6 +1016,7 @@ function Query({
       ? 'PromQL'
       : 'MetricsQL'
   const submit = () => {
+    if (report.blocked) return
     if (query === draft.trim()) report.reload()
     else run(draft.trim())
   }
@@ -1002,14 +1078,16 @@ function Query({
             }
           }}
         />
-        <button
-          className="primary"
-          disabled={!draft.trim() || report.pending}
-          onClick={submit}
-        >
-          <Play size={14} />
-          Run
-        </button>
+        <Permit checks={report.checks}>
+          <button
+            className="primary"
+            disabled={!draft.trim() || report.pending}
+            onClick={submit}
+          >
+            <Play size={14} />
+            Run
+          </button>
+        </Permit>
       </div>
       <Scroll>
         <Results report={report}>
@@ -1141,7 +1219,7 @@ function Waterfall({ trace, close, ask }) {
   )
 }
 
-function Traces({ sources, call, ask }) {
+function Traces({ sources, call, ask, scope }) {
   const [endpoint, setEndpoint] = useSaved('endpoint', ''),
     [minutes, setMinutes] = useSaved('minutes', 60)
   const [service, pick] = useSaved('service', ''),
@@ -1150,9 +1228,11 @@ function Traces({ sources, call, ask }) {
   const [detail, view] = useSaved('detail', null)
   const target = sources.find((s) => s.id === 'victoriaTraces')
   const selected = endpoint || target?.endpoint || ''
+  const checks = serviceChecks(target, selected, scope.namespace)
   const list = useReport(
     call,
     { op: 'telemetry.traces', endpoint: selected },
+    checks,
     'list',
   )
   const report = useReport(
@@ -1167,6 +1247,7 @@ function Traces({ sources, call, ask }) {
           limit: 30,
         }
       : null,
+    checks,
   )
   const reading = service || traceId ? report : list
   useInvestigation(reading, {
@@ -1210,6 +1291,7 @@ function Traces({ sources, call, ask }) {
         className="kt-tools"
         onSubmit={(e) => {
           e.preventDefault()
+          if (reading.blocked) return
           if (traceId === draft.trim()) report.reload()
           else {
             pick('')
@@ -1218,7 +1300,9 @@ function Traces({ sources, call, ask }) {
         }}
       >
         <SearchBox value={draft} set={edit} placeholder="Trace ID" />
-        <button disabled={!draft.trim()}>Find trace</button>
+        <Permit checks={checks}>
+          <button disabled={!draft.trim()}>Find trace</button>
+        </Permit>
       </form>
       <Scroll>
         <Results report={reading}>
@@ -1270,6 +1354,7 @@ function Silence({
   call,
   namespace,
   endpoint,
+  checks,
   close,
   notify,
   refresh,
@@ -1279,9 +1364,10 @@ function Silence({
   const [comment, note] = useState(''),
     [createdBy, author] = useState(''),
     [busy, pending] = useState(false)
+  const blocked = usePermission(checks)
   async function save(e) {
     e.preventDefault()
-    if (busy) return
+    if (busy || blocked || !endpoint) return
     pending(true)
     try {
       if (!silence) {
@@ -1388,14 +1474,18 @@ function Silence({
           <button type="button" disabled={busy} onClick={close}>
             Cancel
           </button>
-          <button
-            className={silence ? 'destructive' : 'primary'}
-            disabled={
-              busy || (!silence && (!createdBy.trim() || !comment.trim()))
-            }
-          >
-            {silence ? 'Expire silence' : 'Create silence'}
-          </button>
+          <Permit checks={checks}>
+            <button
+              className={silence ? 'destructive' : 'primary'}
+              disabled={
+                busy ||
+                !endpoint ||
+                (!silence && (!createdBy.trim() || !comment.trim()))
+              }
+            >
+              {silence ? 'Expire silence' : 'Create silence'}
+            </button>
+          </Permit>
         </div>
       </form>
     </Layer>
@@ -1412,11 +1502,22 @@ function Alerts({ call, scope, notify, sources, ask }) {
     [edit, form] = useSaved('edit', null)
   const namespace = global ? '' : scope.namespace
   const selected = endpoint || source?.endpoint
-  const report = useReport(call, {
-    op: 'telemetry.alerts',
-    namespace,
-    endpoint: selected,
-  })
+  const report = useReport(
+    call,
+    {
+      op: 'telemetry.alerts',
+      namespace,
+      endpoint: selected,
+    },
+    serviceChecks(source, selected, namespace),
+  )
+  const target = report.data?.endpoint || selected
+  const create = serviceChecks(source, target, namespace, 'create')
+  // Expiration in a namespace reads the existing silence to check its matchers.
+  const expire = [
+    namespace && serviceChecks(source, target, namespace),
+    serviceChecks(source, target, namespace, 'delete'),
+  ].flat()
   useInvestigation(report, {
     source: 'alertmanager',
     endpoint: selected,
@@ -1449,10 +1550,16 @@ function Alerts({ call, scope, notify, sources, ask }) {
           value={filter}
           set={find}
         />
-        <button disabled={report.pending} onClick={start}>
-          <Plus size={14} />
-          New silence
-        </button>
+        <Permit checks={create}>
+          <button
+            disabled={report.pending || !target}
+            title={!target ? 'No Alertmanager endpoint selected' : undefined}
+            onClick={start}
+          >
+            <Plus size={14} />
+            New silence
+          </button>
+        </Permit>
       </div>
       <div className="kt-tools">
         {['Alerts', 'Silences'].map((title, i) => (
@@ -1519,13 +1626,16 @@ function Alerts({ call, scope, notify, sources, ask }) {
         >
           <div className="kt-tools">
             {(!silences || detail.status?.state !== 'expired') && (
-              <button
-                onClick={() =>
-                  form(silences ? { silence: detail } : { alert: detail })
-                }
-              >
-                {silences ? 'Expire silence' : 'Silence alert'}
-              </button>
+              <Permit checks={silences ? expire : create}>
+                <button
+                  disabled={!target}
+                  onClick={() =>
+                    form(silences ? { silence: detail } : { alert: detail })
+                  }
+                >
+                  {silences ? 'Expire silence' : 'Silence alert'}
+                </button>
+              </Permit>
             )}
             <Evidence ask={ask} value={detail} />
           </div>
@@ -1536,7 +1646,8 @@ function Alerts({ call, scope, notify, sources, ask }) {
         <Silence
           {...edit}
           namespace={namespace}
-          endpoint={report.data?.endpoint || selected}
+          endpoint={target}
+          checks={edit.silence ? expire : create}
           call={call}
           notify={notify}
           refresh={() => {
@@ -1566,12 +1677,16 @@ function Timeline({ call, obj, scope, openResource, ask }) {
     [query, search] = useSaved('query', '')
   const [detail, inspect] = useSaved('detail', null),
     [podsVisible, toggle] = useSaved('podsVisible', false)
-  const report = useReport(call, {
-    op: 'telemetry.investigate',
-    minutes,
-    uid: obj?.metadata?.uid,
-    ...target,
-  })
+  const report = useReport(
+    call,
+    {
+      op: 'telemetry.investigate',
+      minutes,
+      uid: obj?.metadata?.uid,
+      ...target,
+    },
+    scope.kind && need('get', scope.kind, scope.namespace, scope.name),
+  )
   const { data } = report
   const pods = data?.pods || []
   const pod =
@@ -1601,6 +1716,7 @@ function Timeline({ call, obj, scope, openResource, ask }) {
         .includes(query.toLowerCase()),
   )
   const link = (pod) => openResource('pods', pod, scope.namespace)
+  const listPods = need('list', 'pods', scope.namespace)
   return (
     <div className="kt-page">
       <div className="kt-tools">
@@ -1712,10 +1828,12 @@ function Timeline({ call, obj, scope, openResource, ask }) {
           <pre>{detail.detail}</pre>
           <div className="kt-tools">
             {detail.pod && pods.some((p) => p.name === detail.pod) && (
-              <button className="kt-action" onClick={() => link(detail.pod)}>
-                {detail.pod}
-                <ArrowUpRight size={15} />
-              </button>
+              <Permit checks={listPods}>
+                <button className="kt-action" onClick={() => link(detail.pod)}>
+                  {detail.pod}
+                  <ArrowUpRight size={15} />
+                </button>
+              </Permit>
             )}
             <Evidence ask={ask} value={detail} />
           </div>
@@ -1724,21 +1842,19 @@ function Timeline({ call, obj, scope, openResource, ask }) {
       {podsVisible && (
         <Layer title="Current pods" close={() => toggle(false)}>
           {pods.map((p) => (
-            <button
-              className="kt-row"
-              key={p.name}
-              onClick={() => link(p.name)}
-            >
-              <Box size={15} />
-              <span className="kt-cut">
-                <strong>{p.name}</strong>
-                <small>
-                  {format(p.cpu, 'cores')} · {format(p.memory, 'bytes')} ·{' '}
-                  {p.restarts ?? '—'} restarts
-                </small>
-              </span>
-              <ArrowUpRight size={15} />
-            </button>
+            <Permit key={p.name} checks={listPods}>
+              <button className="kt-row" onClick={() => link(p.name)}>
+                <Box size={15} />
+                <span className="kt-cut">
+                  <strong>{p.name}</strong>
+                  <small>
+                    {format(p.cpu, 'cores')} · {format(p.memory, 'bytes')} ·{' '}
+                    {p.restarts ?? '—'} restarts
+                  </small>
+                </span>
+                <ArrowUpRight size={15} />
+              </button>
+            </Permit>
           ))}
         </Layer>
       )}

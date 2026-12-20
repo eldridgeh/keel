@@ -422,6 +422,7 @@ async function destination(a, obj) {
   const path = pathFor(descriptor, ns, name)
   return {
     path,
+    target: { kind: descriptor.resource, namespace: ns, name },
     body: desired(obj),
     label: obj.kind + '/' + (ns ? ns + '/' : '') + name,
   }
@@ -452,10 +453,37 @@ function changes(live, next, label) {
   return lines.join('\n')
 }
 
-async function apply(a) {
-  const preview = a.op === 'diff'
+async function manifestTargets(a) {
   const targets = []
   for (const obj of manifests(a.yaml)) targets.push(await destination(a, obj))
+  return targets
+}
+
+// Resolve the same targets as apply, including Lists, custom kinds and default
+// namespaces. Only check existence once the panel has permission to read them.
+async function manifestChecks(a) {
+  const targets = await manifestTargets(a)
+  const checks = []
+  for (const { target, path } of targets) {
+    if (!a.checkMissing) {
+      checks.push({ ...target, verb: 'get' }, { ...target, verb: 'patch' })
+      continue
+    }
+    try {
+      await api(a, path)
+    } catch (error) {
+      if (error.statusCode !== 404) throw error
+      // Kubernetes' PATCH handler authorizes the fallback create at this
+      // named URL, unlike a POST to the resource collection.
+      checks.push({ ...target, verb: 'create' })
+    }
+  }
+  return checks
+}
+
+async function apply(a) {
+  const preview = a.op === 'diff'
+  const targets = await manifestTargets(a)
   const output = []
   for (const { path, body, label } of targets) {
     try {
@@ -519,6 +547,8 @@ export async function cluster(a) {
       return list({ ...a, namespace: '' }, 'nodes.metrics.k8s.io')
     case 'revisions':
       return revisions(a)
+    case 'manifestChecks':
+      return manifestChecks(a)
     case 'diff':
     case 'apply':
       return apply(a)

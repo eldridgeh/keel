@@ -19,6 +19,7 @@ import {
   X,
 } from 'lucide-react'
 import Wave from './Wave.jsx'
+import { Permit, need, usePermission, checking } from './Permissions.jsx'
 import './Objects.css'
 
 const stamp = (v) => (v ? new Date(v).toLocaleString() : '—')
@@ -27,12 +28,36 @@ const encodePath = (path) =>
 const message = (e) => e?.message || String(e)
 const showValue = (v) =>
   v == null ? '—' : typeof v === 'object' ? JSON.stringify(v) : String(v)
+const hpa = 'horizontalpodautoscalers.autoscaling'
+const definitions = 'customresourcedefinitions.apiextensions.k8s.io'
+
+export function objectRead(mode, { kind, namespace, name }) {
+  if (mode === 'scaling' && kind !== hpa) return [need('list', hpa, namespace)]
+  const get = need('get', kind, namespace, name)
+  if (mode === 'schema' && kind !== definitions)
+    return [need('get', definitions, '', kind), get]
+  return [get]
+}
+function editChecks(scope, mode) {
+  return [
+    ...objectRead(mode, scope),
+    need('patch', scope.kind, scope.namespace, scope.name),
+  ]
+}
+
 const icon = 16
-function Icon({ label, icon: Glyph, ...props }) {
-  return (
+function Icon({ label, icon: Glyph, checks, lazy, ...props }) {
+  const button = (
     <button type="button" title={label} aria-label={label} {...props}>
       <Glyph size={icon} />
     </button>
+  )
+  return checks ? (
+    <Permit checks={checks} lazy={lazy}>
+      {button}
+    </Permit>
+  ) : (
+    button
   )
 }
 
@@ -71,6 +96,7 @@ function Empty({ children }) {
 // A native child dialog preserves scroll and focus on the underlying resource.
 function Editor({
   title,
+  checks,
   close,
   save,
   button,
@@ -82,6 +108,7 @@ function Editor({
   back,
   large,
 }) {
+  const blocked = usePermission(checks)
   const ref = useRef(null)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
@@ -101,7 +128,7 @@ function Editor({
   }, [])
   async function submit(e) {
     e.preventDefault()
-    if (busy || disabled || readOnly) return
+    if (busy || disabled || readOnly || blocked) return
     if (!back) scroll.current = ref.current.querySelector('fieldset').scrollTop
     setBusy(true)
     setError('')
@@ -142,13 +169,15 @@ function Editor({
             {readOnly ? 'Done' : 'Cancel'}
           </button>
           {!readOnly && (
-            <button
-              className={danger ? 'destructive' : 'primary'}
-              disabled={busy || disabled}
-            >
-              {busy && <LoaderCircle className="ko-spin" size={icon} />}
-              {button}
-            </button>
+            <Permit checks={checks}>
+              <button
+                className={danger ? 'destructive' : 'primary'}
+                disabled={busy || disabled}
+              >
+                {busy && <LoaderCircle className="ko-spin" size={icon} />}
+                {button}
+              </button>
+            </Permit>
           )}
         </div>
         {error && (
@@ -173,131 +202,163 @@ function metricText(value, target) {
   return current ?? '—'
 }
 
-function Scaling({ result, scope, openResource }) {
+function Scaling({ result, scope, openResource, resources = [] }) {
   if (!result.length) return <Empty>No autoscaler targets this workload.</Empty>
-  return result.map((h) => (
-    <section key={h.name} className="ko-part">
-      <div className="ko-bar">
-        <button
-          className="ko-link"
-          onClick={() =>
-            openResource(
-              'horizontalpodautoscalers.autoscaling',
-              h.name,
-              scope.namespace,
-            )
-          }
-        >
-          {h.name}
-          <ArrowUpRight size={icon} />
-        </button>
-        <span className="grow" />
-        <button
-          className="ko-link"
-          onClick={() =>
-            openResource(h.target.kind, h.target.name, scope.namespace)
-          }
-        >
-          {h.target.kind} / {h.target.name}
-          <ArrowUpRight size={icon} />
-        </button>
-      </div>
-      <Stats
-        facts={[
-          ['Current', h.current],
-          ['Desired', h.desired],
-          ['Range', h.min + ' – ' + h.max],
-          ['Last scale', stamp(h.lastScaleTime)],
-        ]}
-      />
-      <h3>Metric targets</h3>
-      {h.metrics.length ? (
-        h.metrics.map((m, i) => {
-          const percent =
-            m.target?.type === 'Utilization' &&
-            m.current?.averageUtilization != null &&
-            m.target.averageUtilization > 0
-              ? (m.current.averageUtilization / m.target.averageUtilization) *
-                100
-              : null
-          return (
-            <div key={i} className="ko-metric">
-              <div className="ko-bar">
-                <div className="grow">
-                  <strong>{m.name}</strong>
-                  <small>
-                    {[
-                      m.type,
-                      m.container,
-                      m.describedObject?.name,
-                      m.target?.type,
-                    ]
-                      .filter(Boolean)
-                      .join(' · ')}
-                  </small>
-                </div>
-                <strong className={percent > 100 ? 'gold' : 'blue'}>
-                  {metricText(m.current, m.target)}
-                </strong>
-                <span className="mut"> / {metricText(m.target, m.target)}</span>
-              </div>
-              {percent != null && (
-                <div className="ko-track">
-                  <i
-                    style={{
-                      width: Math.min(100, percent) + '%',
-                      background: percent > 100 ? 'var(--gold)' : 'var(--blue)',
-                    }}
-                  />
-                </div>
-              )}
-              {m.selector && (
-                <small className="code">{JSON.stringify(m.selector)}</small>
-              )}
-            </div>
-          )
-        })
-      ) : (
-        <small>No metric targets reported.</small>
-      )}
-      {h.conditions.map((c) => (
-        <div className="ko-condition" key={c.type}>
-          <strong>
-            {c.type} · {c.status}
-          </strong>
-          <small>{c.message || c.reason}</small>
-        </div>
-      ))}
-      <h3>Retained scaling events</h3>
-      {h.history.length ? (
-        h.history.map((e, i) => (
-          <div key={i} className="ko-line">
-            <i
-              className={
-                'dot ' + (e.reason === 'SuccessfulRescale' ? 'green' : 'gold')
+  return result.map((h) => {
+    const target =
+      resources.find(
+        (r) => r.kind === h.target.kind && r.apiVersion === h.target.apiVersion,
+      ) || resources.find((r) => r.kind === h.target.kind)
+    return (
+      <section key={h.name} className="ko-part">
+        <div className="ko-bar">
+          <Permit checks={need('list', hpa, scope.namespace)}>
+            <button
+              className="ko-link"
+              onClick={() => openResource(hpa, h.name, scope.namespace)}
+            >
+              {h.name}
+              <ArrowUpRight size={icon} />
+            </button>
+          </Permit>
+          <span className="grow" />
+          <Permit
+            checks={
+              target &&
+              need(
+                'list',
+                target.resource,
+                target.namespaced === false ? '' : scope.namespace,
+              )
+            }
+          >
+            <button
+              className="ko-link"
+              disabled={!target}
+              title={!target ? 'The target API was not discovered.' : undefined}
+              onClick={() =>
+                openResource(target.resource, h.target.name, scope.namespace)
               }
-            />
-            <div>
-              <strong>
-                {e.reason}
-                {e.count > 1 ? ' × ' + e.count : ''}
-              </strong>
-              <p>{e.message}</p>
-              <small>{stamp(e.time)}</small>
-            </div>
+            >
+              {h.target.kind} / {h.target.name}
+              <ArrowUpRight size={icon} />
+            </button>
+          </Permit>
+        </div>
+        <Stats
+          facts={[
+            ['Current', h.current],
+            ['Desired', h.desired],
+            ['Range', h.min + ' – ' + h.max],
+            ['Last scale', stamp(h.lastScaleTime)],
+          ]}
+        />
+        <h3>Metric targets</h3>
+        {h.metrics.length ? (
+          h.metrics.map((m, i) => {
+            const percent =
+              m.target?.type === 'Utilization' &&
+              m.current?.averageUtilization != null &&
+              m.target.averageUtilization > 0
+                ? (m.current.averageUtilization / m.target.averageUtilization) *
+                  100
+                : null
+            return (
+              <div key={i} className="ko-metric">
+                <div className="ko-bar">
+                  <div className="grow">
+                    <strong>{m.name}</strong>
+                    <small>
+                      {[
+                        m.type,
+                        m.container,
+                        m.describedObject?.name,
+                        m.target?.type,
+                      ]
+                        .filter(Boolean)
+                        .join(' · ')}
+                    </small>
+                  </div>
+                  <strong className={percent > 100 ? 'gold' : 'blue'}>
+                    {metricText(m.current, m.target)}
+                  </strong>
+                  <span className="mut">
+                    {' '}
+                    / {metricText(m.target, m.target)}
+                  </span>
+                </div>
+                {percent != null && (
+                  <div className="ko-track">
+                    <i
+                      style={{
+                        width: Math.min(100, percent) + '%',
+                        background:
+                          percent > 100 ? 'var(--gold)' : 'var(--blue)',
+                      }}
+                    />
+                  </div>
+                )}
+                {m.selector && (
+                  <small className="code">{JSON.stringify(m.selector)}</small>
+                )}
+              </div>
+            )
+          })
+        ) : (
+          <small>No metric targets reported.</small>
+        )}
+        {h.conditions.map((c) => (
+          <div className="ko-condition" key={c.type}>
+            <strong>
+              {c.type} · {c.status}
+            </strong>
+            <small>{c.message || c.reason}</small>
           </div>
-        ))
-      ) : (
-        <small>{h.historyError || 'No rescale events returned.'}</small>
-      )}
-    </section>
-  ))
+        ))}
+        <h3>Retained scaling events</h3>
+        {h.history.length ? (
+          h.history.map((e, i) => (
+            <div key={i} className="ko-line">
+              <i
+                className={
+                  'dot ' + (e.reason === 'SuccessfulRescale' ? 'green' : 'gold')
+                }
+              />
+              <div>
+                <strong>
+                  {e.reason}
+                  {e.count > 1 ? ' × ' + e.count : ''}
+                </strong>
+                <p>{e.message}</p>
+                <small>{stamp(e.time)}</small>
+              </div>
+            </div>
+          ))
+        ) : (
+          <small>{h.historyError || 'No rescale events returned.'}</small>
+        )}
+      </section>
+    )
+  })
 }
 
 function Jobs({ result: r, scope, call, openResource, done, publish }) {
   const [edit, setEdit] = useState(null)
   const [schedule, setSchedule] = useState(r.schedule || '')
   const cron = r.kind === 'CronJob'
+  const scheduleChecks = editChecks(scope, 'jobs')
+  const retryChecks = (source) => [
+    need(
+      'get',
+      source?.kind || scope.kind,
+      scope.namespace,
+      source?.name || scope.name,
+    ),
+    need('create', 'jobs.batch', scope.namespace),
+  ]
+  const browseJobs = usePermission(
+    !cron && need('list', 'jobs.batch', scope.namespace),
+  )
   const toggle = r.suspended ? 'Resume' : 'Suspend'
   function open(action, row) {
     setSchedule(r.schedule || '')
@@ -342,7 +403,8 @@ function Jobs({ result: r, scope, call, openResource, done, publish }) {
       throw Error('Choose a Job action.')
     const created = await call({ op: 'objects.retry', ...target })
     done('Job ' + created.name + ' created')
-    if (!edit.cron) openResource('jobs.batch', created.name, scope.namespace)
+    if (!edit.cron && !browseJobs)
+      openResource('jobs.batch', created.name, scope.namespace)
   }
   return (
     <section className="ko-part">
@@ -359,6 +421,7 @@ function Jobs({ result: r, scope, call, openResource, done, publish }) {
             <Icon
               icon={Pencil}
               label="Edit schedule"
+              checks={scheduleChecks}
               onClick={() => open('Schedule')}
             />
           </div>
@@ -389,18 +452,22 @@ function Jobs({ result: r, scope, call, openResource, done, publish }) {
         </>
       )}
       <div className="ko-bar">
-        <button
-          className="primary"
-          onClick={() => open(cron ? 'Run now' : 'Retry')}
-        >
-          <Play size={icon} />
-          {cron ? 'Run now' : 'Retry'}
-        </button>
-        {(!r.run || !['Complete', 'Failed'].includes(r.run.state)) && (
-          <button onClick={() => open(toggle)}>
-            {r.suspended ? <Play size={icon} /> : <Pause size={icon} />}
-            {toggle}
+        <Permit checks={retryChecks()}>
+          <button
+            className="primary"
+            onClick={() => open(cron ? 'Run now' : 'Retry')}
+          >
+            <Play size={icon} />
+            {cron ? 'Run now' : 'Retry'}
           </button>
+        </Permit>
+        {(!r.run || !['Complete', 'Failed'].includes(r.run.state)) && (
+          <Permit checks={scheduleChecks}>
+            <button onClick={() => open(toggle)}>
+              {r.suspended ? <Play size={icon} /> : <Pause size={icon} />}
+              {toggle}
+            </button>
+          </Permit>
         )}
       </div>
       <h3>
@@ -409,43 +476,53 @@ function Jobs({ result: r, scope, call, openResource, done, publish }) {
       {r.history.length ? (
         r.history.map((row) => (
           <div key={row.uid} className="ko-run">
-            <button
-              className="ko-open"
-              onClick={() =>
-                openResource(
-                  cron ? 'jobs.batch' : 'pods',
-                  row.name,
-                  scope.namespace,
-                )
-              }
+            <Permit
+              checks={need(
+                'list',
+                cron ? 'jobs.batch' : 'pods',
+                scope.namespace,
+              )}
             >
-              <i
-                className={
-                  'dot ' +
-                  (['Complete', 'Succeeded'].includes(row.state)
-                    ? 'green'
-                    : row.state === 'Failed'
-                      ? 'red'
-                      : 'blue')
+              <button
+                className="ko-open"
+                onClick={() =>
+                  openResource(
+                    cron ? 'jobs.batch' : 'pods',
+                    row.name,
+                    scope.namespace,
+                  )
                 }
-              />
-              <span className="grow">
-                <strong>{row.name}</strong>
-                <small>
-                  {row.state} · {stamp(row.started || row.created)}
-                  {row.ended ? ' – ' + stamp(row.ended) : ''}
-                </small>
-                {row.scheduleTime && (
-                  <small>Scheduled for {stamp(row.scheduleTime)}</small>
-                )}
-                {row.reason && <small>{row.reason}</small>}
-              </span>
-              <ChevronRight size={icon} />
-            </button>
+              >
+                <i
+                  className={
+                    'dot ' +
+                    (['Complete', 'Succeeded'].includes(row.state)
+                      ? 'green'
+                      : row.state === 'Failed'
+                        ? 'red'
+                        : 'blue')
+                  }
+                />
+                <span className="grow">
+                  <strong>{row.name}</strong>
+                  <small>
+                    {row.state} · {stamp(row.started || row.created)}
+                    {row.ended ? ' – ' + stamp(row.ended) : ''}
+                  </small>
+                  {row.scheduleTime && (
+                    <small>Scheduled for {stamp(row.scheduleTime)}</small>
+                  )}
+                  {row.reason && <small>{row.reason}</small>}
+                </span>
+                <ChevronRight size={icon} />
+              </button>
+            </Permit>
             {cron && (
               <Icon
                 icon={RefreshCw}
+                lazy={r.history.length > 20}
                 label={'Retry ' + row.name}
+                checks={retryChecks({ kind: 'jobs.batch', name: row.name })}
                 onClick={() => open('Retry', row)}
               />
             )}
@@ -456,6 +533,11 @@ function Jobs({ result: r, scope, call, openResource, done, publish }) {
       )}
       {edit && (
         <Editor
+          checks={
+            scheduling || action === 'Schedule'
+              ? scheduleChecks
+              : retryChecks(edit.target)
+          }
           scope={
             edit.target.name ? { ...scope, name: edit.target.name } : scope
           }
@@ -524,7 +606,9 @@ function asBase64(text) {
 
 function KeyEditor({ entry, result, scope, close, call, done }) {
   const secret = result.kind === 'Secret'
-  const readOnly = result.immutable
+  const checks = editChecks(scope, 'data')
+  const blocked = usePermission(checks)
+  const readOnly = result.immutable || !!blocked
   const [key, setKey] = useState(entry?.key || '')
   const [group, setGroup] = useState(entry?.group || 'data')
   const [reveal, setReveal] = useState(!secret || !entry)
@@ -588,9 +672,10 @@ function KeyEditor({ entry, result, scope, close, call, done }) {
   return (
     <Editor
       scope={scope}
+      checks={checks}
       close={close}
       save={save}
-      readOnly={readOnly}
+      readOnly={result.immutable}
       disabled={!remove && (!key || (!reveal && key === entry?.key))}
       title={
         readOnly
@@ -650,9 +735,10 @@ function KeyEditor({ entry, result, scope, close, call, done }) {
               disabled={!reveal}
               onClick={copy}
             />
-            {entry && !readOnly && (
+            {entry && !result.immutable && (
               <Icon
                 icon={Trash2}
+                checks={checks}
                 label="Remove key"
                 className="danger"
                 onClick={() => setRemove(true)}
@@ -693,14 +779,17 @@ function Data(props) {
     <section className="ko-part">
       <div className="ko-bar">
         <Filter value={q} onChange={setQ} placeholder="Filter keys" />
-        <button
-          className="primary"
-          disabled={r.immutable}
-          onClick={() => setEditing({ result: r })}
-        >
-          <Plus size={icon} />
-          Add key
-        </button>
+        <Permit checks={editChecks(props.scope, 'data')}>
+          <button
+            className="primary"
+            disabled={r.immutable}
+            title={r.immutable ? 'This object is immutable.' : undefined}
+            onClick={() => setEditing({ result: r })}
+          >
+            <Plus size={icon} />
+            Add key
+          </button>
+        </Permit>
       </div>
       <small>
         {r.type || r.kind} · {r.entries.length} keys
@@ -1089,6 +1178,7 @@ function FieldEditor({ field: f, result, scope, close, call, done }) {
   return (
     <Editor
       scope={scope}
+      checks={editChecks(scope, 'schema')}
       large={structured}
       title={review ? 'Review field' : 'Edit field'}
       button={review ? (remove ? 'Remove field' : 'Save field') : 'Validate'}
@@ -1159,6 +1249,7 @@ function FieldEditor({ field: f, result, scope, close, call, done }) {
 
 function Schema(props) {
   const { result: r, load } = props
+  const checks = editChecks(props.scope, 'schema')
   const [path, setPath] = useState([])
   const [query, setQuery] = useState('')
   const [field, setField] = useState(null)
@@ -1273,22 +1364,29 @@ function Schema(props) {
           return (
             <div className="ko-run" key={key}>
               {drill || canEdit ? (
-                <button
-                  className="ko-open"
-                  onClick={drill ? () => jump(next) : edit}
-                >
-                  {row}
-                  {drill ? (
-                    <ChevronRight size={icon} />
-                  ) : (
-                    <Pencil size={icon} />
-                  )}
-                </button>
+                <Permit checks={drill ? null : checks}>
+                  <button
+                    className="ko-open"
+                    onClick={drill ? () => jump(next) : edit}
+                  >
+                    {row}
+                    {drill ? (
+                      <ChevronRight size={icon} />
+                    ) : (
+                      <Pencil size={icon} />
+                    )}
+                  </button>
+                </Permit>
               ) : (
                 <div className="ko-open">{row}</div>
               )}
               {drill && canEdit && (
-                <Icon label={'Edit ' + key} icon={Pencil} onClick={edit} />
+                <Icon
+                  label={'Edit ' + key}
+                  icon={Pencil}
+                  checks={checks}
+                  onClick={edit}
+                />
               )}
             </div>
           )
@@ -1333,6 +1431,8 @@ export default function Objects(props) {
 }
 function Panel(props) {
   const { mode, scope, call, notify, ask, refresh } = props
+  const checks = objectRead(mode, scope)
+  const blocked = usePermission(checks)
   const [result, setResult] = useState(null)
   const [state, setState] = useState('loading')
   const [nonce, reload] = useState(0)
@@ -1347,6 +1447,7 @@ function Panel(props) {
   }
   useEffect(() => {
     let current = true
+    if (blocked) return
     setState('loading')
     callback
       .current({
@@ -1371,6 +1472,7 @@ function Panel(props) {
       current = false
     }
   }, [
+    blocked,
     mode,
     scope.config,
     scope.context,
@@ -1402,6 +1504,7 @@ function Panel(props) {
         <Icon
           icon={state === 'loading' ? LoaderCircle : RefreshCw}
           label="Refresh details"
+          checks={checks}
           disabled={state === 'loading'}
           onClick={() => load()}
         />
@@ -1411,17 +1514,24 @@ function Panel(props) {
           <div inert={state === 'loading'}>
             <View {...props} result={result} done={done} load={load} />
           </div>
+        ) : blocked && blocked !== checking ? (
+          <Empty>{blocked}</Empty>
         ) : state === 'loading' ? (
           <Wave label="Reading data" />
         ) : (
           <Empty>
             Unavailable
-            <button onClick={() => load()}>Retry</button>
+            <Permit checks={checks}>
+              <button onClick={() => load()}>Retry</button>
+            </Permit>
           </Empty>
         )}
         {result && state === 'error' && (
           <div role="alert" className="ko-alert">
-            Showing previous data<button onClick={() => load()}>Retry</button>
+            Showing previous data
+            <Permit checks={checks}>
+              <button onClick={() => load()}>Retry</button>
+            </Permit>
           </div>
         )}
       </div>

@@ -196,15 +196,11 @@ async function services(a) {
       /^https(?:-|$)/.test(port.name) ||
       port.appProtocol === 'https'
     const endpoint = namespace + '/' + name + ':' + number
+    // Kubernetes authorizes the entire Service proxy path segment, including
+    // the TLS prefix and port. Preserve it for named permission checks.
+    const proxyName = (secure ? 'https:' : '') + name + ':' + number
     const path =
-      '/api/v1/namespaces/' +
-      namespace +
-      '/services/' +
-      (secure ? 'https:' : '') +
-      name +
-      ':' +
-      number +
-      '/proxy'
+      '/api/v1/namespaces/' + namespace + '/services/' + proxyName + '/proxy'
     const prefix =
       id === 'victoriaMetrics' &&
       (number === 8481 ||
@@ -215,6 +211,7 @@ async function services(a) {
     targets.push({
       id,
       endpoint,
+      proxyName,
       path: path + prefix,
       headless: spec.clusterIP === 'None',
     })
@@ -378,6 +375,9 @@ async function discover(a) {
         name,
         endpoint: matches[0]?.endpoint || '',
         endpoints: matches.map((t) => t.endpoint),
+        proxyNames: Object.fromEntries(
+          matches.map((t) => [t.endpoint, t.proxyName]),
+        ),
         status: 'ready',
         detail: '',
       }

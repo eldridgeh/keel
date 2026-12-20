@@ -1,4 +1,12 @@
 import Wave from './Wave.jsx'
+import {
+  Permit,
+  anyOf,
+  checking,
+  need,
+  usePermission,
+  usePermissions,
+} from './Permissions.jsx'
 import React, { useState, useMemo, useEffect } from 'react'
 import {
   ArrowRight,
@@ -13,6 +21,10 @@ import {
 import './Access.css'
 
 const join = (xs) => xs?.join(', ') || '–'
+const review = (resource) => need('create', resource + '.authorization.k8s.io')
+const rbac = (kind) => kind.toLowerCase() + 's.rbac.authorization.k8s.io'
+const canBrowse = (item) =>
+  item && need('list', rbac(item.kind), item.namespace)
 function Rules({ rows }) {
   return (
     <div className="ka-rules">
@@ -49,6 +61,13 @@ function Check({ scope, resources, call, notify, namespaces }) {
   })
   const [result, show] = useState(null)
   const [busy, wait] = useState(false)
+  const blocked = usePermission(
+    review(
+      draft.subject.trim()
+        ? 'subjectaccessreviews'
+        : 'selfsubjectaccessreviews',
+    ),
+  )
   const change = (k, v) => {
     show(null)
     set({
@@ -77,6 +96,7 @@ function Check({ scope, resources, call, notify, namespaces }) {
   )
   async function submit(e) {
     e.preventDefault()
+    if (blocked || busy) return
     wait(true)
     show(null)
     try {
@@ -88,6 +108,7 @@ function Check({ scope, resources, call, notify, namespaces }) {
         : undefined
       const r = await call({
         ...draft,
+        subject: draft.subject.trim(),
         op: 'access.check',
         namespace: namespaced === false ? '' : draft.namespace,
         groups,
@@ -146,10 +167,12 @@ function Check({ scope, resources, call, notify, namespaces }) {
         {field('groups', 'Groups for named user', 'Comma-separated groups', {
           disabled: !draft.subject,
         })}
-        <button className="primary" disabled={busy}>
-          <ShieldCheck size={17} />
-          {busy ? 'Checking…' : 'Check access'}
-        </button>
+        <Permit reason={blocked}>
+          <button className="primary" disabled={busy}>
+            <ShieldCheck size={17} />
+            {busy ? 'Checking…' : 'Check access'}
+          </button>
+        </Permit>
       </fieldset>
       <p className="muted">
         A named subject requires SubjectAccessReview access. Supply its groups,
@@ -187,12 +210,7 @@ function Bindings({ result, filter, openResource }) {
     ) || []
   const b = match.find((x) => x.name + '@' + x.namespace === focus) || match[0]
   const role = result?.roles[b?.roleKey]
-  const open = (x) =>
-    openResource(
-      x.kind.toLowerCase() + 's.rbac.authorization.k8s.io',
-      x.name,
-      x.namespace,
-    )
+  const open = (x) => openResource(rbac(x.kind), x.name, x.namespace)
   return b ? (
     <div className="ka-map">
       <div className="ka-links">
@@ -222,23 +240,27 @@ function Bindings({ result, filter, openResource }) {
           {!b.subjects.length && 'None'}
         </div>
         <div className="ka-flow">
-          <button onClick={() => open(b)}>
-            <span>
-              <small>
-                {b.kind} · {b.namespace || 'Cluster'}
-              </small>
-              {b.name}
-            </span>
-            <ExternalLink size={14} />
-          </button>
+          <Permit checks={canBrowse(b)}>
+            <button onClick={() => open(b)}>
+              <span>
+                <small>
+                  {b.kind} · {b.namespace || 'Cluster'}
+                </small>
+                {b.name}
+              </span>
+              <ExternalLink size={14} />
+            </button>
+          </Permit>
           <ArrowRight size={16} className="muted" />
-          <button onClick={() => open(role)} disabled={!role}>
-            <span>
-              <small>{b.roleRef.kind}</small>
-              {b.roleRef.name}
-            </span>
-            <ExternalLink size={14} />
-          </button>
+          <Permit checks={canBrowse(role)}>
+            <button onClick={() => open(role)} disabled={!role}>
+              <span>
+                <small>{b.roleRef.kind}</small>
+                {b.roleRef.name}
+              </span>
+              <ExternalLink size={14} />
+            </button>
+          </Permit>
         </div>
         {role ? (
           <Rules rows={role.rules} />
@@ -278,10 +300,20 @@ export default function Access({
   const [state, load] = useState({})
   const [reload, retry] = useState(0)
   const rules = tab === 'My rules'
+  // Role and identity lookups are optional. Either binding list is useful.
+  const [rulesReason, bindingsReason] = usePermissions([
+    review('selfsubjectrulesreviews'),
+    anyOf(
+      need('list', rbac('RoleBinding'), namespace),
+      need('list', rbac('ClusterRoleBinding')),
+    ),
+  ])
+  const reasons = { 'My rules': rulesReason, Bindings: bindingsReason }
+  const blocked = reasons[tab]
   const key = JSON.stringify([tab, namespace, reload])
   const { result, failed } = state.key === key ? state : {}
   useEffect(() => {
-    if (tab === 'Check access' || (rules && !namespace)) return
+    if (blocked || tab === 'Check access' || (rules && !namespace)) return
     let live = true
     const timer = setTimeout(
       () =>
@@ -301,7 +333,7 @@ export default function Access({
       live = false
       clearTimeout(timer)
     }
-  }, [call, key, notify])
+  }, [call, key, notify, blocked])
   const rows = useMemo(
     () =>
       [
@@ -320,16 +352,17 @@ export default function Access({
     <div className="ka-wrap">
       <div className="ka-tabs">
         {['My rules', 'Check access', 'Bindings'].map((t) => (
-          <button
-            key={t}
-            aria-pressed={t === tab}
-            onClick={() => {
-              choose(t)
-              search('')
-            }}
-          >
-            {t}
-          </button>
+          <Permit key={t} reason={reasons[t]}>
+            <button
+              aria-pressed={t === tab}
+              onClick={() => {
+                choose(t)
+                search('')
+              }}
+            >
+              {t}
+            </button>
+          </Permit>
         ))}
       </div>
       <datalist id="ka-namespaces">
@@ -389,7 +422,11 @@ export default function Access({
             )}
           </div>
           <div className="ka-scroll">
-            {rules && !namespace ? (
+            {blocked === checking ? (
+              <Wave label="Checking permissions" />
+            ) : blocked ? (
+              <div className="empty">{blocked}</div>
+            ) : rules && !namespace ? (
               <div className="empty">
                 Choose a namespace to review your rules.
               </div>

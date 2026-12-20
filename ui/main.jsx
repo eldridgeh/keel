@@ -36,9 +36,17 @@ import {
 } from 'lucide-react'
 import './theme.css'
 import Overview from './Overview.jsx'
-import Inspector from './Inspector.jsx'
-import Dialogs, { Icon } from './Dialogs.jsx'
+import Inspector, { inspectorChecks } from './Inspector.jsx'
+import Dialogs, { Icon, actionChecks } from './Dialogs.jsx'
 import { views, resourceViews } from './features.js'
+import {
+  PermissionsProvider,
+  Permit,
+  usePermissions,
+  need,
+  checking,
+} from './Permissions.jsx'
+import { permissionStore } from './permissionStore.js'
 import { run } from './bridge.js'
 import { basics, health, identity, related, servicesFor } from './model.js'
 
@@ -162,10 +170,38 @@ function App() {
   const type =
     resources.find((x) => x.resource === kind) ||
     basics.find((x) => x.resource === kind)
+  const [helmDriver, setDriver] = useState('secret')
+  const [reviewVersion, recheck] = useState(0)
+  const review = () => {
+    recheck((v) => v + 1)
+    refresh()
+  }
+  const access = useMemo(
+    () =>
+      permissionStore((a) => {
+        if (expired || !connected) throw Error('Reconnect kubeconfig')
+        return run({ binding, config, context, ...a })
+      }),
+    [binding, config, context, expired, connected, reviewVersion],
+  )
+  const listScope = type?.namespaced === false ? '' : namespace
+  const [listBlocked, watchBlocked, namespaceBlocked] = usePermissions(
+    connected && !expired
+      ? [
+          need('list', kind, listScope),
+          auto && need('watch', kind, listScope),
+          need('list', 'namespaces'),
+        ]
+      : [],
+    access,
+  )
   const key = uid(nav)
   const { list, busy, more, loadMore, polling, visible } = useResources({
     key,
     connected: connected && !expired,
+    listBlocked,
+    watchBlocked,
+    holdDenied: !!modal && !!listBlocked,
     binding,
     config,
     context,
@@ -213,6 +249,23 @@ function App() {
     [binding, config, context, kind, name, ns, namespace, !!obj],
   )
   const call = useCallback((a) => run({ ...scope, ...a }), [scope])
+  const [podBlock, serviceBlock, feedBlock] = usePermissions(
+    obj
+      ? [
+          (obj.kind === 'Node' || !!obj.spec?.selector) &&
+            obj.kind !== 'Pod' &&
+            need('list', 'pods', ns),
+          !['Node', 'Service'].includes(obj.kind) &&
+            (obj.kind === 'Pod' || !!obj.spec?.selector) &&
+            need('list', 'services', ns),
+          auto &&
+            obj.kind !== 'Pod' &&
+            (obj.kind === 'Node' || !!obj.spec?.selector) &&
+            need('watch', 'pods', ns),
+        ]
+      : [],
+    access,
+  )
   const { pods, services } = links.key === targetKey ? links : empty
   const [tone, reason] = obj ? health(obj) : ['mut', '']
   const rev = obj?.metadata.annotations?.['deployment.kubernetes.io/revision']
@@ -292,6 +345,8 @@ function App() {
         result.contexts.find((x) => x.name === result.current) ||
         result.contexts[0]
       expire(false)
+      setDriver(result.helmDriver || 'secret')
+      recheck((v) => v + 1)
       setContexts(result.contexts)
       history.current = []
       setNav({
@@ -331,27 +386,35 @@ function App() {
     if (!connected) return
     let alive = true
     setNamespaces([])
-    setResources(basics)
-    for (const op of ['namespaces', 'resources']) {
-      run({ op, binding, config, context })
+    if (!expired && !namespaceBlocked)
+      run({ op: 'namespaces', binding, config, context })
         .then((rows) => {
-          if (!alive) return
-          if (op === 'namespaces') setNamespaces(rows.sort())
-          else {
-            const map = new Map(
-              [...basics, ...rows].map((x) => [x.resource, x]),
-            )
-            setResources([...map.values()])
-          }
+          if (alive) setNamespaces(rows.sort())
         })
         .catch((e) => {
           if (alive) notify(e, true)
         })
-    }
     return () => {
       alive = false
     }
-  }, [connected, binding, config, context])
+  }, [connected, binding, config, context, namespaceBlocked, notify, expired])
+  useEffect(() => {
+    if (!connected || expired) return
+    let alive = true
+    setResources(basics)
+    run({ op: 'resources', binding, config, context })
+      .then((rows) => {
+        if (!alive) return
+        const map = new Map([...basics, ...rows].map((x) => [x.resource, x]))
+        setResources([...map.values()])
+      })
+      .catch((e) => {
+        if (alive) notify(e, true)
+      })
+    return () => {
+      alive = false
+    }
+  }, [connected, binding, config, context, expired, notify])
   const hasMore = list.key === key && !!list.cursor && !list.error
   useEffect(() => {
     if (expired || !hasMore || busy || more || modal) return
@@ -386,9 +449,14 @@ function App() {
     side.current?.scrollTo({ top: 0 })
   }, [filter, attention, key])
   useEffect(() => {
-    if (!obj) return
+    if (!obj || expired || podBlock === checking || serviceBlock === checking)
+      return
     let live = true
-    related(obj, call)
+    related(obj, (a) =>
+      (a.kind === 'pods' && podBlock) || (a.kind === 'services' && serviceBlock)
+        ? Promise.resolve([])
+        : call(a),
+    )
       .then((result) => {
         if (live) link({ ...result, key: targetKey })
       })
@@ -401,7 +469,7 @@ function App() {
     return () => {
       live = false
     }
-  }, [targetKey, obj, call, notify])
+  }, [targetKey, obj, call, notify, podBlock, serviceBlock, expired])
   useEffect(() => {
     const feed = links.feed
     if (
@@ -409,6 +477,7 @@ function App() {
       !auto ||
       !visible ||
       modal ||
+      feedBlock ||
       !feed ||
       links.key !== targetKey
     )
@@ -433,7 +502,17 @@ function App() {
       clearTimeout(timer)
       stop()
     }
-  }, [expired, auto, visible, modal, links.feed, targetKey, scope, refresh])
+  }, [
+    expired,
+    auto,
+    visible,
+    modal,
+    links.feed,
+    targetKey,
+    scope,
+    refresh,
+    feedBlock,
+  ])
   const outstanding = key !== list.key || (!obj && hasMore)
   const stale = expired || (key === list.key && !!list.error)
   useEffect(() => {
@@ -596,455 +675,488 @@ function App() {
   const ready = key === list.key
   const pending = outstanding || busy
   return (
-    <div className="frame">
-      <header className="row bar">
-        <div className="row brand">
-          <Mark />
-          <span>Keel</span>
-        </div>
-        {connected && (
-          <>
-            <select
-              className="context"
-              value={context}
-              onChange={(e) => {
-                const c = contexts.find((c) => c.name === e.target.value)
-                reset({ context: c.name, namespace: c.namespace })
-              }}
-              title={context}
-              aria-label="Cluster context"
-            >
-              {contexts.map((c) => (
-                <option key={c.name}>{c.name}</option>
-              ))}
-            </select>
-            <select
-              className="namespace"
-              value={namespace}
-              onChange={(e) =>
-                e.target.value === ':other'
-                  ? show({ mode: 'namespace' })
-                  : setNamespace(e.target.value)
-              }
-              title={namespace || 'All namespaces'}
-              aria-label="Namespace"
-            >
-              <option value="">All namespaces</option>
-              {[...new Set([namespace, ...namespaces])]
-                .filter(Boolean)
-                .map((n) => (
-                  <option key={n}>{n}</option>
-                ))}
-              <option value=":other">Enter name…</option>
-            </select>
-          </>
-        )}
-        <div className="grow" />
-        {connected &&
-          ['overview', 'monitoring'].map((id) => {
-            const [label, Glyph] = views[id]
-            return (
-              <button
-                key={id}
-                className="bare clusterShortcut"
-                title={label}
-                aria-label={label}
-                onClick={tools(id)}
-              >
-                <Glyph size={17} />
-                <span>{id === 'overview' ? 'Cluster' : label}</span>
-              </button>
-            )
-          })}
-        <Icon
-          label="Kubeconfig"
-          icon={FolderKey}
-          styleName="wide"
-          onClick={tools('config')}
-        />
-        {connected && (
-          <>
-            <button className="bare wide" onClick={tools('helm')}>
-              <Layers size={16} />
-              Helm
-            </button>
-            <Icon
-              icon={Plus}
-              label="Apply a manifest"
-              styleName="wide"
-              onClick={tools('create')}
-            />
-          </>
-        )}
-        <Icon
-          icon={theme === 'light' ? Moon : Sun}
-          label="Change theme"
-          styleName="normal"
-          onClick={() => setTheme(theme === 'light' ? 'dark' : 'light')}
-        />
-        <Icon icon={Settings2} label="Cluster tools" onClick={tools('tools')} />
-      </header>
-      {connected ? (
-        <div
-          className={
-            'layout ' + (drawer ? 'open ' : '') + (hidden ? 'hidden' : '')
-          }
-        >
-          <aside>
-            <div className="row">
-              <h2 className="grow">Resources</h2>
-              <Icon
-                icon={PanelLeft}
-                label="Collapse resources"
-                styleName="desktop"
-                onClick={() => collapse(true)}
-              />
-              <Icon
-                icon={X}
-                label="Close resources"
-                styleName="mobile"
-                onClick={() => toggle(false)}
-              />
-            </div>
-            <button
-              className="kind row"
-              onClick={tools('kinds')}
-              title={kind}
-              aria-label="Select resource kind"
-            >
-              <Boxes size={17} />
-              <span className="grow">{kind.split('.')[0]}</span>
-              <ChevronDown size={15} />
-            </button>
-            <label className="find row">
-              <Search size={16} />
-              <input
-                ref={search}
-                aria-label="Filter resources"
-                placeholder="Find a resource…"
-                value={filter}
-                onChange={(e) => setNav({ ...nav, filter: e.target.value })}
-              />
-              {filter ? (
-                <Icon
-                  label="Clear search"
-                  icon={X}
-                  onClick={() => setNav({ ...nav, filter: '' })}
-                />
-              ) : (
-                <kbd>/</kbd>
-              )}
-            </label>
-            <div>
-              <button
-                className={'item ' + (!attention ? 'chosen' : '')}
-                onClick={() => setNav({ ...nav, attention: false })}
-              >
-                <Box size={16} />
-                <span className="grow">All resources</span>
-                <small>
-                  {items.length}
-                  {hasMore ? '+' : ''}
-                </small>
-              </button>
-              <button
-                className={'item ' + (attention ? 'chosen' : '')}
-                onClick={() => setNav({ ...nav, attention: true })}
-              >
-                <CircleAlert
-                  size={16}
-                  className={attentionCount ? 'red' : ''}
-                />
-                <span className="grow">Needs attention</span>
-                <small>
-                  {attentionCount}
-                  {hasMore ? '+' : ''}
-                </small>
-              </button>
-            </div>
-            <div className="row cap">
-              <span className="grow">{type?.kind || kind}</span>
-              <span>Status</span>
-            </div>
-            <div
-              className="list grow"
-              ref={side}
-              onScroll={(e) => {
-                const el = e.currentTarget
-                if (
-                  hasMore &&
-                  !busy &&
-                  el.scrollTop + el.clientHeight >= el.scrollHeight - 260
-                )
-                  loadMore()
-              }}
-            >
-              {filtered.map((o) => {
-                const [c, r] = health(o)
-                return (
-                  <button
-                    key={identity(o)}
-                    aria-current={obj === o ? 'true' : undefined}
-                    title={nameOf(o)}
-                    className={'item entry ' + (obj === o ? 'current' : '')}
-                    onClick={() =>
-                      travel({
-                        name: nameOf(o),
-                        ns: o.metadata.namespace || '',
-                      })
-                    }
-                  >
-                    <i className={'dot ' + c} />
-                    <span className="grow">
-                      {nameOf(o)}
-                      {!namespace && <small>{o.metadata.namespace}</small>}
-                    </span>
-                    <small className={c}>{r.replace(' ready', '')}</small>
-                  </button>
-                )
-              })}
-              {!filtered.length &&
-                (pending || hasMore ? (
-                  <Wave compact label="Reading resources" />
-                ) : (
-                  <div className="empty">
-                    {list.error ? 'List unavailable' : 'No matches'}
-                  </div>
-                ))}
-              {!!filtered.length && hasMore && (
-                <button
-                  className="item"
-                  disabled={busy || more}
-                  onClick={loadMore}
-                >
-                  {more ? 'Loading…' : 'Load more'}
-                </button>
-              )}
-              {list.error && ready && (
-                <button className="item" disabled={busy} onClick={refresh}>
-                  Retry list
-                </button>
-              )}
-            </div>
-          </aside>
-          <main>
-            <div className="row title">
-              <Icon
-                label="Browse resources"
-                icon={Menu}
-                styleName={hidden ? '' : 'mobile'}
-                onClick={() => {
-                  toggle(matchMedia('(max-width:760px)').matches)
-                  collapse(false)
-                }}
-              />
-              <Icon
-                label="Back"
-                disabled={!history.current.length}
-                icon={ArrowLeft}
-                onClick={back}
-              />
-              <div className="grow">
-                <div className="crumb">
-                  {obj?.kind || type?.kind || kind} <span>/</span>{' '}
-                  {ns ||
-                    (!type?.namespaced
-                      ? 'Cluster'
-                      : namespace || 'All namespaces')}
-                </div>
-                <h1 title={name}>
-                  {name ||
-                    (pending
-                      ? 'Loading…'
-                      : list.error
-                        ? 'Unable to load'
-                        : nav.name
-                          ? 'Selection unavailable'
-                          : 'No resources')}
-                </h1>
-                <div className="row status">
-                  {reason && (
-                    <span className={tone}>
-                      <i className="dot" /> {reason}
-                    </span>
-                  )}
-                  {rev && <span>Revision {rev}</span>}
-                  {stale && ready && <span className="gold">Stale</span>}
-                </div>
-              </div>
-              {obj && (
-                <>
-                  <button
-                    className="primary ask"
-                    aria-label="Ask an agent"
-                    onClick={() => ask()}
-                  >
-                    <Sparkles size={17} />
-                    <span>Ask agent</span>
-                  </button>
-                  <Icon
-                    icon={Ellipsis}
-                    label="Resource actions"
-                    onClick={tools('actions')}
-                  />
-                </>
-              )}
-            </div>
-            <nav aria-label="Resource views">
-              {tabs.map((x) => (
-                <button
-                  disabled={
-                    !obj ||
-                    (x === 'Logs' && !pods.length && obj?.kind !== 'Pod')
-                  }
-                  key={x}
-                  aria-current={tab === x ? 'page' : undefined}
-                  className={tab === x ? 'on' : ''}
-                  onClick={() => {
-                    if (tab !== x) go(x)
-                  }}
-                >
-                  {x}
-                </button>
-              ))}
-              {shortcuts.map((mode) => (
-                <button key={mode} className="quickView" onClick={tools(mode)}>
-                  {views[mode][0]}
-                </button>
-              ))}
-            </nav>
-            <div ref={area} className="content">
-              {obj && linking && tab === 'Overview' ? (
-                <Wave label="Reading related resources" />
-              ) : obj ? (
-                <div className="fade" key={targetKey + tab}>
-                  {tab === 'Overview' ? (
-                    <Overview
-                      {...shared}
-                      podView={nav.podView}
-                      onPodView={(value) => {
-                        podState.current = value
-                      }}
-                    />
-                  ) : (
-                    <Inspector
-                      {...shared}
-                      visit={nav.visit}
-                      tab={tab}
-                      initialPod={nav.pod}
-                    />
-                  )}
-                </div>
-              ) : (
-                <div className="empty">
-                  {pending ? (
-                    <Wave label="Reading cluster" />
-                  ) : list.error ? (
-                    <button onClick={refresh}>Retry</button>
-                  ) : nav.name ? (
-                    <>
-                      <span>{nav.name} is no longer in this list.</span>
-                      <button onClick={() => reset({})}>
-                        Return to resources
-                      </button>
-                    </>
-                  ) : (
-                    <button onClick={tools('create')}>
-                      <Plus size={15} />
-                      Apply a manifest
-                    </button>
-                  )}
-                </div>
-              )}
-            </div>
-          </main>
-        </div>
-      ) : (
-        <section className="landing">
-          <Server size={36} />
-          <h1>{starting ? 'Reading contexts…' : 'Connect to Kubernetes'}</h1>
-          {!starting && (
+    <PermissionsProvider store={access} helmDriver={helmDriver}>
+      <div className="frame">
+        <header className="row bar">
+          <div className="row brand">
+            <Mark />
+            <span>Keel</span>
+          </div>
+          {connected && (
             <>
-              <p>Choose a kubeconfig on the host running Orca.</p>
-              <button className="primary" onClick={tools('config')}>
-                <FolderKey size={16} />
-                Choose kubeconfig
-              </button>
+              <select
+                className="context"
+                value={context}
+                onChange={(e) => {
+                  const c = contexts.find((c) => c.name === e.target.value)
+                  reset({ context: c.name, namespace: c.namespace })
+                }}
+                title={context}
+                aria-label="Cluster context"
+              >
+                {contexts.map((c) => (
+                  <option key={c.name}>{c.name}</option>
+                ))}
+              </select>
+              <select
+                className="namespace"
+                value={namespace}
+                onChange={(e) =>
+                  e.target.value === ':other'
+                    ? show({ mode: 'namespace' })
+                    : setNamespace(e.target.value)
+                }
+                title={namespace || 'All namespaces'}
+                aria-label="Namespace"
+              >
+                <option value="">All namespaces</option>
+                {[...new Set([namespace, ...namespaces])]
+                  .filter(Boolean)
+                  .map((n) => (
+                    <option key={n}>{n}</option>
+                  ))}
+                <option value=":other">Enter name…</option>
+              </select>
             </>
           )}
-        </section>
-      )}
-      <footer className="row">
-        <i
-          className={'dot ' + (connected && ready && !stale ? 'green' : 'gold')}
-        />
-        <span>
-          {expired
-            ? 'Reconnect kubeconfig'
-            : connected
-              ? busy
-                ? 'Refreshing'
-                : list.error
-                  ? 'Refresh failed'
-                  : list.time
-                    ? 'Updated ' + list.time.toLocaleTimeString()
-                    : 'Connecting'
-              : 'Keel for Kubernetes'}
-        </span>
-        <div className="grow" />
-        {connected && (
-          <>
-            <button className="bare" onClick={tools('forward')}>
-              Port forwards
-            </button>
-            <button
-              className="bare"
-              aria-label="Auto refresh"
-              disabled={expired}
-              aria-pressed={auto && !expired}
-              onClick={() => watch(!auto)}
-            >
-              {auto ? <Pause size={14} /> : <Clock size={14} />}{' '}
-              {auto
-                ? modal || expired
-                  ? 'Paused'
-                  : polling
-                    ? 'Every 15s'
-                    : 'Live'
-                : 'Manual'}
-            </button>
-            <Icon
-              icon={RefreshCw}
-              label={expired ? 'Reconnect' : 'Refresh'}
-              disabled={busy && !expired}
-              onClick={expired ? tools('config') : refresh}
-            />
-          </>
+          <div className="grow" />
+          {connected &&
+            ['overview', 'monitoring'].map((id) => {
+              const [label, Glyph] = views[id]
+              return (
+                <Permit key={id} checks={actionChecks(id, scope, obj, pods)}>
+                  <button
+                    className="bare clusterShortcut"
+                    title={label}
+                    aria-label={label}
+                    onClick={tools(id)}
+                  >
+                    <Glyph size={17} />
+                    <span>{id === 'overview' ? 'Cluster' : label}</span>
+                  </button>
+                </Permit>
+              )
+            })}
+          <Icon
+            label="Kubeconfig"
+            icon={FolderKey}
+            styleName="wide"
+            onClick={tools('config')}
+          />
+          {connected && (
+            <>
+              <button className="bare wide" onClick={tools('helm')}>
+                <Layers size={16} />
+                Helm
+              </button>
+              <Icon
+                icon={Plus}
+                label="Apply a manifest"
+                styleName="wide"
+                onClick={tools('create')}
+              />
+            </>
+          )}
+          <Icon
+            icon={theme === 'light' ? Moon : Sun}
+            label="Change theme"
+            styleName="normal"
+            onClick={() => setTheme(theme === 'light' ? 'dark' : 'light')}
+          />
+          <Icon
+            icon={Settings2}
+            label="Cluster tools"
+            onClick={tools('tools')}
+          />
+        </header>
+        {connected ? (
+          <div
+            className={
+              'layout ' + (drawer ? 'open ' : '') + (hidden ? 'hidden' : '')
+            }
+          >
+            <aside>
+              <div className="row">
+                <h2 className="grow">Resources</h2>
+                <Icon
+                  icon={PanelLeft}
+                  label="Collapse resources"
+                  styleName="desktop"
+                  onClick={() => collapse(true)}
+                />
+                <Icon
+                  icon={X}
+                  label="Close resources"
+                  styleName="mobile"
+                  onClick={() => toggle(false)}
+                />
+              </div>
+              <button
+                className="kind row"
+                onClick={tools('kinds')}
+                title={kind}
+                aria-label="Select resource kind"
+              >
+                <Boxes size={17} />
+                <span className="grow">{kind.split('.')[0]}</span>
+                <ChevronDown size={15} />
+              </button>
+              <label className="find row">
+                <Search size={16} />
+                <input
+                  ref={search}
+                  aria-label="Filter resources"
+                  placeholder="Find a resource…"
+                  value={filter}
+                  onChange={(e) => setNav({ ...nav, filter: e.target.value })}
+                />
+                {filter ? (
+                  <Icon
+                    label="Clear search"
+                    icon={X}
+                    onClick={() => setNav({ ...nav, filter: '' })}
+                  />
+                ) : (
+                  <kbd>/</kbd>
+                )}
+              </label>
+              <div>
+                <button
+                  className={'item ' + (!attention ? 'chosen' : '')}
+                  onClick={() => setNav({ ...nav, attention: false })}
+                >
+                  <Box size={16} />
+                  <span className="grow">All resources</span>
+                  <small>
+                    {items.length}
+                    {hasMore ? '+' : ''}
+                  </small>
+                </button>
+                <button
+                  className={'item ' + (attention ? 'chosen' : '')}
+                  onClick={() => setNav({ ...nav, attention: true })}
+                >
+                  <CircleAlert
+                    size={16}
+                    className={attentionCount ? 'red' : ''}
+                  />
+                  <span className="grow">Needs attention</span>
+                  <small>
+                    {attentionCount}
+                    {hasMore ? '+' : ''}
+                  </small>
+                </button>
+              </div>
+              <div className="row cap">
+                <span className="grow">{type?.kind || kind}</span>
+                <span>Status</span>
+              </div>
+              <div
+                className="list grow"
+                ref={side}
+                onScroll={(e) => {
+                  const el = e.currentTarget
+                  if (
+                    hasMore &&
+                    !busy &&
+                    el.scrollTop + el.clientHeight >= el.scrollHeight - 260
+                  )
+                    loadMore()
+                }}
+              >
+                {filtered.map((o) => {
+                  const [c, r] = health(o)
+                  return (
+                    <button
+                      key={identity(o)}
+                      aria-current={obj === o ? 'true' : undefined}
+                      title={nameOf(o)}
+                      className={'item entry ' + (obj === o ? 'current' : '')}
+                      onClick={() =>
+                        travel({
+                          name: nameOf(o),
+                          ns: o.metadata.namespace || '',
+                        })
+                      }
+                    >
+                      <i className={'dot ' + c} />
+                      <span className="grow">
+                        {nameOf(o)}
+                        {!namespace && <small>{o.metadata.namespace}</small>}
+                      </span>
+                      <small className={c}>{r.replace(' ready', '')}</small>
+                    </button>
+                  )
+                })}
+                {!filtered.length &&
+                  (pending || hasMore ? (
+                    <Wave compact label="Reading resources" />
+                  ) : (
+                    <div className="empty">
+                      {list.error ? 'List unavailable' : 'No matches'}
+                    </div>
+                  ))}
+                {!!filtered.length && hasMore && (
+                  <button
+                    className="item"
+                    disabled={busy || more}
+                    onClick={loadMore}
+                  >
+                    {more ? 'Loading…' : 'Load more'}
+                  </button>
+                )}
+                {list.error && ready && (
+                  <button className="item" disabled={busy} onClick={review}>
+                    Retry list
+                  </button>
+                )}
+              </div>
+            </aside>
+            <main>
+              <div className="row title">
+                <Icon
+                  label="Browse resources"
+                  icon={Menu}
+                  styleName={hidden ? '' : 'mobile'}
+                  onClick={() => {
+                    toggle(matchMedia('(max-width:760px)').matches)
+                    collapse(false)
+                  }}
+                />
+                <Icon
+                  label="Back"
+                  disabled={!history.current.length}
+                  icon={ArrowLeft}
+                  onClick={back}
+                />
+                <div className="grow">
+                  <div className="crumb">
+                    {obj?.kind || type?.kind || kind} <span>/</span>{' '}
+                    {ns ||
+                      (!type?.namespaced
+                        ? 'Cluster'
+                        : namespace || 'All namespaces')}
+                  </div>
+                  <h1 title={name}>
+                    {name ||
+                      (pending
+                        ? 'Loading…'
+                        : list.error
+                          ? 'Unable to load'
+                          : nav.name
+                            ? 'Selection unavailable'
+                            : 'No resources')}
+                  </h1>
+                  <div className="row status">
+                    {reason && (
+                      <span className={tone}>
+                        <i className="dot" /> {reason}
+                      </span>
+                    )}
+                    {rev && <span>Revision {rev}</span>}
+                    {stale && ready && <span className="gold">Stale</span>}
+                  </div>
+                </div>
+                {obj && (
+                  <>
+                    <button
+                      className="primary ask"
+                      aria-label="Ask an agent"
+                      onClick={() => ask()}
+                    >
+                      <Sparkles size={17} />
+                      <span>Ask agent</span>
+                    </button>
+                    <Icon
+                      icon={Ellipsis}
+                      label="Resource actions"
+                      onClick={tools('actions')}
+                    />
+                  </>
+                )}
+              </div>
+              <nav aria-label="Resource views">
+                {tabs.map((x) => (
+                  <Permit
+                    key={x}
+                    checks={inspectorChecks(x, scope, obj, pods)}
+                    reason={
+                      x === 'Logs' && !pods.length && obj?.kind !== 'Pod'
+                        ? podBlock
+                        : null
+                    }
+                  >
+                    <button
+                      disabled={
+                        !obj ||
+                        (x === 'Logs' && !pods.length && obj?.kind !== 'Pod')
+                      }
+                      aria-current={tab === x ? 'page' : undefined}
+                      className={tab === x ? 'on' : ''}
+                      onClick={() => {
+                        if (tab !== x) go(x)
+                      }}
+                    >
+                      {x}
+                    </button>
+                  </Permit>
+                ))}
+                {shortcuts.map((mode) => (
+                  <Permit
+                    key={mode}
+                    checks={actionChecks(
+                      mode,
+                      scope,
+                      obj,
+                      pods,
+                      resources,
+                      namespace,
+                    )}
+                  >
+                    <button className="quickView" onClick={tools(mode)}>
+                      {views[mode][0]}
+                    </button>
+                  </Permit>
+                ))}
+              </nav>
+              <div ref={area} className="content">
+                {obj && linking && tab === 'Overview' ? (
+                  <Wave label="Reading related resources" />
+                ) : obj ? (
+                  <div className="fade" key={targetKey + tab}>
+                    {tab === 'Overview' ? (
+                      <Overview
+                        {...shared}
+                        podView={nav.podView}
+                        onPodView={(value) => {
+                          podState.current = value
+                        }}
+                      />
+                    ) : (
+                      <Inspector
+                        {...shared}
+                        visit={nav.visit}
+                        tab={tab}
+                        initialPod={nav.pod}
+                      />
+                    )}
+                  </div>
+                ) : (
+                  <div className="empty">
+                    {pending ? (
+                      <Wave label="Reading cluster" />
+                    ) : list.error ? (
+                      <div className="stack">
+                        {list.denied && <span>{list.denied}</span>}
+                        <button onClick={review}>Retry</button>
+                      </div>
+                    ) : nav.name ? (
+                      <>
+                        <span>{nav.name} is no longer in this list.</span>
+                        <button onClick={() => reset({})}>
+                          Return to resources
+                        </button>
+                      </>
+                    ) : (
+                      <button onClick={tools('create')}>
+                        <Plus size={15} />
+                        Apply a manifest
+                      </button>
+                    )}
+                  </div>
+                )}
+              </div>
+            </main>
+          </div>
+        ) : (
+          <section className="landing">
+            <Server size={36} />
+            <h1>{starting ? 'Reading contexts…' : 'Connect to Kubernetes'}</h1>
+            {!starting && (
+              <>
+                <p>Choose a kubeconfig on the host running Orca.</p>
+                <button className="primary" onClick={tools('config')}>
+                  <FolderKey size={16} />
+                  Choose kubeconfig
+                </button>
+              </>
+            )}
+          </section>
         )}
-      </footer>
-      {stack.map((entry, index) => (
-        <Dialogs
-          key={index + entry.mode}
-          {...{
-            ...shared,
-            modal: entry,
-            covered: entry !== modal,
-            namespaces,
-            version,
-            show,
-            close,
-            connect,
-            resources,
-            choose,
-            setNamespace,
-            namespace,
-          }}
-        />
-      ))}
-      {toast && (
-        <Notice item={toast} key={toast.id} clear={() => setToast(null)} />
-      )}
-    </div>
+        <footer className="row">
+          <i
+            className={
+              'dot ' + (connected && ready && !stale ? 'green' : 'gold')
+            }
+          />
+          <span>
+            {expired
+              ? 'Reconnect kubeconfig'
+              : connected
+                ? busy
+                  ? 'Refreshing'
+                  : list.error
+                    ? 'Refresh failed'
+                    : list.time
+                      ? 'Updated ' + list.time.toLocaleTimeString()
+                      : 'Connecting'
+                : 'Keel for Kubernetes'}
+          </span>
+          <div className="grow" />
+          {connected && (
+            <>
+              <button className="bare" onClick={tools('forward')}>
+                Port forwards
+              </button>
+              <button
+                className="bare"
+                aria-label="Auto refresh"
+                disabled={expired}
+                aria-pressed={auto && !expired}
+                onClick={() => watch(!auto)}
+              >
+                {auto ? <Pause size={14} /> : <Clock size={14} />}{' '}
+                {auto
+                  ? modal || expired
+                    ? 'Paused'
+                    : polling
+                      ? 'Every 15s'
+                      : 'Live'
+                  : 'Manual'}
+              </button>
+              <Icon
+                icon={RefreshCw}
+                label={expired ? 'Reconnect' : 'Refresh'}
+                disabled={busy && !expired}
+                onClick={expired ? tools('config') : review}
+              />
+            </>
+          )}
+        </footer>
+        {stack.map((entry, index) => (
+          <Dialogs
+            key={index + entry.mode}
+            {...{
+              ...shared,
+              modal: entry,
+              covered: entry !== modal,
+              namespaces,
+              version,
+              show,
+              close,
+              connect,
+              resources,
+              choose,
+              setNamespace,
+              namespace,
+            }}
+          />
+        ))}
+        {toast && (
+          <Notice item={toast} key={toast.id} clear={() => setToast(null)} />
+        )}
+      </div>
+    </PermissionsProvider>
   )
 }
 createRoot(document.getElementById('root')).render(<App />)

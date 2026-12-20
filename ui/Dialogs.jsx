@@ -14,14 +14,71 @@ import {
 import { handoff, basics, health } from './model.js'
 
 import Access from './Access.jsx'
-import Fleet from './Fleet.jsx'
-import Topology from './Topology.jsx'
+import Fleet, { fleetRead } from './Fleet.jsx'
+import Topology, { topologyRead } from './Topology.jsx'
 import Telemetry from './Telemetry.jsx'
 import Monitor from './Monitor.jsx'
-import Objects from './Objects.jsx'
+import Objects, { objectRead } from './Objects.jsx'
 import { views, resourceViews } from './features.js'
 import Ops from './Ops.jsx'
+import { Permit, need, usePermission, anyOf, checking } from './Permissions.jsx'
+import { execChecks, forwardChecks } from './opsPermissions.js'
 import { Edit, revisionDiff } from './Inspector.jsx'
+
+export function actionChecks(
+  mode,
+  scope,
+  obj,
+  pods = [],
+  resources,
+  namespaceFallback,
+) {
+  const { kind, namespace, name } = scope
+  const target = need('get', kind, namespace, name)
+  switch (mode) {
+    case 'scale':
+      return need('patch', kind, namespace, name, 'scale')
+    case 'restart':
+      return need('patch', kind, namespace, name)
+    case 'delete':
+      return need('delete', kind, namespace, name)
+    case 'runJob':
+      return [target, need('create', 'jobs.batch', namespace)]
+    case 'pod':
+      return anyOf(...pods.map(execChecks))
+    case 'exec':
+      return execChecks(obj)
+    case 'forward':
+      return forwardChecks(obj)
+    case 'overview':
+    case 'node':
+      return fleetRead(mode, scope)
+    case 'scheduling':
+      return obj?.kind === 'Pod'
+        ? fleetRead(mode, scope)
+        : anyOf(...pods.map((p) => fleetRead(mode, p.metadata)))
+    case 'scaling':
+    case 'jobs':
+    case 'data':
+    case 'schema':
+      return objectRead(mode, scope)
+    case 'network':
+    case 'storage':
+      return topologyRead(
+        mode,
+        namespace ||
+          obj?.spec?.claimRef?.namespace ||
+          obj?.spec?.volumeSnapshotRef?.namespace ||
+          namespaceFallback ||
+          '',
+        resources,
+      )
+    case 'timeline':
+      return target
+    default:
+      return null
+  }
+}
 
 export function Icon({ label, icon: Icon, styleName = '', ...args }) {
   return (
@@ -181,7 +238,19 @@ function Agents({
     }
     notify('Prompt copied')
   }
+  const evidenceChecks = {
+    Events: need('list', 'events', scope.namespace),
+    Logs:
+      pod &&
+      ['', 'log'].map((sub) =>
+        need('get', 'pods', pod.metadata.namespace, pod.metadata.name, sub),
+      ),
+    'Revision diff': need('list', 'replicasets.apps', scope.namespace),
+  }
+  const previewChecks = include.map((option) => evidenceChecks[option])
+  const blocked = usePermission(previewChecks)
   async function preview() {
+    if (blocked) return
     collect(true)
     try {
       const pieces = await Promise.all(
@@ -357,18 +426,24 @@ function Agents({
             <div className="row choices">
               {choices.map((label) => (
                 <label key={label}>
-                  <input
-                    type="checkbox"
-                    checked={include.includes(label)}
-                    disabled={reading}
-                    onChange={(e) =>
-                      setInclude((a) =>
-                        e.target.checked
-                          ? [...a, label]
-                          : a.filter((v) => v !== label),
-                      )
+                  <Permit
+                    checks={
+                      include.includes(label) ? null : evidenceChecks[label]
                     }
-                  />
+                  >
+                    <input
+                      type="checkbox"
+                      checked={include.includes(label)}
+                      disabled={reading}
+                      onChange={(e) =>
+                        setInclude((a) =>
+                          e.target.checked
+                            ? [...a, label]
+                            : a.filter((v) => v !== label),
+                        )
+                      }
+                    />
+                  </Permit>
                   {label}
                 </label>
               ))}
@@ -380,8 +455,8 @@ function Agents({
         {dest.startsWith('b')
           ? 'A one-time run replies in bot chat.'
           : 'A new workspace terminal starts the agent.'}{' '}
-        Review sensitive data before sending. Keel MCP uses the kubeconfig
-        selected on this host.
+        Review sensitive data before sending. Keel MCP can use any context in
+        the loaded kubeconfig, including contexts with more access.
       </small>
       <div className="row">
         {(options?.botError || options?.workspaceError) && (
@@ -428,26 +503,42 @@ function Agents({
             </button>
           </>
         ) : (
-          <button
-            className="primary"
-            disabled={reading || !question.trim()}
-            onClick={preview}
-          >
-            {reading ? 'Reading…' : 'Preview handoff'}
-            <ChevronRight size={15} />
-          </button>
+          <Permit checks={previewChecks}>
+            <button
+              className="primary"
+              disabled={reading || !question.trim()}
+              onClick={preview}
+            >
+              {reading ? 'Reading…' : 'Preview handoff'}
+              <ChevronRight size={15} />
+            </button>
+          </Permit>
         )}
       </div>
     </div>
   )
 }
-function Kinds({ resources, choose, active }) {
+function Kinds({ resources, choose, active, namespace }) {
   const [filter, query] = useState('')
+  const container = useRef()
+  const [pending, select] = useState('')
+  const resourceCheck = (x) =>
+    x && need('list', x.resource, x.namespaced === false ? '' : namespace)
   const list = resources.filter((x) =>
     (x.kind + ' ' + x.resource)
       .toLowerCase()
       .includes(filter.trim().toLowerCase()),
   )
+  const first = list[0]
+  const blocked = usePermission(resourceCheck(first))
+  // If Enter beats the review, finish the exact filtered selection once it
+  // arrives. Changing the search or closing the dialog cancels the intent.
+  useEffect(() => {
+    if (!pending || pending !== first?.resource || blocked === checking) return
+    select('')
+    if (blocked) container.current?.querySelector('button')?.focus()
+    else choose(first)
+  }, [pending, blocked, first, choose])
   return (
     <div className="stack">
       <label className="find row">
@@ -456,29 +547,38 @@ function Kinds({ resources, choose, active }) {
           placeholder="Find a kind or API group"
           data-focus=""
           value={filter}
-          onChange={(e) => query(e.target.value)}
+          onChange={(e) => {
+            select('')
+            query(e.target.value)
+          }}
           onKeyDown={(e) => {
             if (e.key === 'Enter' && list[0]) {
               e.preventDefault()
-              choose(list[0])
+              select(list[0].resource)
             }
           }}
         />
       </label>
-      <div className="kindlist">
+      <div className="kindlist" ref={container}>
         {list.map((x) => (
-          <button key={x.resource} className="item" onClick={() => choose(x)}>
-            <Boxes size={16} />
-            <span className="grow">
-              {x.kind}
-              <small>{x.resource}</small>
-            </span>
-            {x.resource === active ? (
-              <Check size={17} />
-            ) : !x.namespaced ? (
-              <small>Cluster</small>
-            ) : null}
-          </button>
+          <Permit
+            lazy={x !== first && list.length > 20}
+            key={x.resource}
+            checks={resourceCheck(x)}
+          >
+            <button className="item" onClick={() => choose(x)}>
+              <Boxes size={16} />
+              <span className="grow">
+                {x.kind}
+                <small>{x.resource}</small>
+              </span>
+              {x.resource === active ? (
+                <Check size={17} />
+              ) : !x.namespaced ? (
+                <small>Cluster</small>
+              ) : null}
+            </button>
+          </Permit>
         ))}
         {!list.length && <p>No matching kinds</p>}
       </div>
@@ -574,8 +674,23 @@ export default function Dialogs(props) {
     (a) => call({ ...opScope, ...a }),
     [call, pod, props.namespace],
   )
+  const checks = (id) =>
+    actionChecks(
+      id,
+      mode === 'tools'
+        ? { ...scope, kind: '', namespace: props.namespace, name: '' }
+        : scope,
+      mode === 'tools' ? null : obj,
+      pods,
+      resources,
+      props.namespace,
+    )
+  const submitChecks = ['restart', 'scale', 'delete', 'runJob'].includes(mode)
+    ? checks(mode)
+    : null
+  const blocked = usePermission(submitChecks)
   async function submit(action, reload = false) {
-    if (busy) return
+    if (busy || blocked) return
     setBusy(true)
     try {
       const result = await action()
@@ -602,18 +717,22 @@ export default function Dialogs(props) {
   const menu = (items) => (
     <div className={'stack options ' + (mode === 'tools' ? 'toolMenu' : '')}>
       {items.filter(Boolean).map(([id, label]) => (
-        <button
-          key={id}
-          className={'item ' + (id === 'delete' ? 'danger' : '')}
-          onClick={() => push(id)}
-        >
-          {views[id] &&
-            React.createElement(views[id][1], { size: 17, className: 'blue' })}
-          <span className="grow">
-            {label || headings[id] || views[id]?.[0]}
-          </span>
-          <ChevronRight size={15} />
-        </button>
+        <Permit key={id} checks={checks(id)}>
+          <button
+            className={'item ' + (id === 'delete' ? 'danger' : '')}
+            onClick={() => push(id)}
+          >
+            {views[id] &&
+              React.createElement(views[id][1], {
+                size: 17,
+                className: 'blue',
+              })}
+            <span className="grow">
+              {label || headings[id] || views[id]?.[0]}
+            </span>
+            <ChevronRight size={15} />
+          </button>
+        </Permit>
       ))}
     </div>
   )
@@ -761,6 +880,7 @@ export default function Dialogs(props) {
           resources={resources.length ? resources : basics}
           choose={choose}
           active={scope.kind}
+          namespace={props.namespace}
         />
       ) : mode === 'agents' ? (
         <Agents
@@ -824,14 +944,12 @@ export default function Dialogs(props) {
       ) : mode === 'pod' ? (
         <div className="kindlist">
           {pods.map((p) => (
-            <button
-              className="item"
-              key={p.metadata.uid}
-              onClick={() => push('exec', { pod: p })}
-            >
-              <Network size={16} />
-              {p.metadata.name}
-            </button>
+            <Permit lazy checks={execChecks(p)} key={p.metadata.uid}>
+              <button className="item" onClick={() => push('exec', { pod: p })}>
+                <Network size={16} />
+                {p.metadata.name}
+              </button>
+            </Permit>
           ))}
         </div>
       ) : ['helm', 'forward', 'exec'].includes(mode) ? (
@@ -896,12 +1014,14 @@ export default function Dialogs(props) {
           )}
           <div className="row">
             <span className="grow" />
-            <button
-              className={mode === 'delete' ? 'destructive' : 'primary'}
-              disabled={busy}
-            >
-              {busy ? 'Working…' : headings[mode]}
-            </button>
+            <Permit checks={submitChecks}>
+              <button
+                className={mode === 'delete' ? 'destructive' : 'primary'}
+                disabled={busy}
+              >
+                {busy ? 'Working…' : headings[mode]}
+              </button>
+            </Permit>
           </div>
         </form>
       )}

@@ -21,6 +21,14 @@ import {
   X,
 } from 'lucide-react'
 import Wave from './Wave.jsx'
+import {
+  Permit,
+  need,
+  anyOf,
+  usePermission,
+  usePermissions,
+  checking,
+} from './Permissions.jsx'
 import './Topology.css'
 
 const key = (x) => (x.namespace ? x.namespace + '/' + x.name : x.name)
@@ -68,23 +76,24 @@ const names = (values) => values.filter(Boolean).join(', ')
 const visits = new WeakMap()
 function Node({ type, item, open, description, color = 'blue', children }) {
   const Icon = icons[type] || Route
+  const kind = item.resource || plural[type]
   return (
     <div className="tp-node">
-      <button
-        className="tp-link"
-        title={'Open ' + type + ' ' + key(item)}
-        onClick={() =>
-          open(item.resource || plural[type], item.name, item.namespace)
-        }
-      >
-        <Icon className={color} size={19} />
-        <span>
-          <small>{type}</small>
-          <strong>{key(item)}</strong>
-          {description && <small>{description}</small>}
-        </span>
-        <ArrowUpRight size={15} />
-      </button>
+      <Permit checks={need('list', kind, item.namespace)}>
+        <button
+          className="tp-link"
+          title={'Open ' + type + ' ' + key(item)}
+          onClick={() => open(kind, item.name, item.namespace)}
+        >
+          <Icon className={color} size={19} />
+          <span>
+            <small>{type}</small>
+            <strong>{key(item)}</strong>
+            {description && <small>{description}</small>}
+          </span>
+          <ArrowUpRight size={15} />
+        </button>
+      </Permit>
       {children}
     </div>
   )
@@ -239,9 +248,11 @@ function Policy({ item: p, open }) {
       <h3>Selected pods · {p.pods.length}</h3>
       <div className="tp-wrap">
         {p.pods.map((name) => (
-          <button key={name} onClick={() => open('pods', name, p.namespace)}>
-            {name}
-          </button>
+          <Permit key={name} checks={need('list', 'pods', p.namespace)}>
+            <button onClick={() => open('pods', name, p.namespace)}>
+              {name}
+            </button>
+          </Permit>
         ))}
       </div>
       <small>
@@ -290,14 +301,15 @@ function NetworkView({ item: s, tab, data, open, choose }) {
         ))}
         <h3>Referenced by · {paths.length}</h3>
         {paths.map((p, i) => (
-          <button
-            className="tp-link"
-            key={i}
-            onClick={() => open(p.resource, p.name, p.namespace)}
-          >
-            {p.name} → {p.namespaceRef}/{p.service}
-            <ArrowUpRight size={14} />
-          </button>
+          <Permit key={i} checks={need('list', p.resource, p.namespace)}>
+            <button
+              className="tp-link"
+              onClick={() => open(p.resource, p.name, p.namespace)}
+            >
+              {p.name} → {p.namespaceRef}/{p.service}
+              <ArrowUpRight size={14} />
+            </button>
+          </Permit>
         ))}
       </>
     )
@@ -409,13 +421,19 @@ function NetworkView({ item: s, tab, data, open, choose }) {
                     </>
                   )
                   return e.pod ? (
-                    <button
-                      className="tp-endpoint"
+                    <Permit
                       key={i}
-                      onClick={() => open('pods', e.pod.name, e.pod.namespace)}
+                      checks={need('list', 'pods', e.pod.namespace)}
                     >
-                      {content}
-                    </button>
+                      <button
+                        className="tp-endpoint"
+                        onClick={() =>
+                          open('pods', e.pod.name, e.pod.namespace)
+                        }
+                      >
+                        {content}
+                      </button>
+                    </Permit>
                   ) : (
                     <div className="tp-endpoint" key={i}>
                       {content}
@@ -473,6 +491,19 @@ function binding(pv, claim) {
     (!pv.claimUID || pv.claimUID === claim.uid)
   )
 }
+// The source read protects against a replaced claim or snapshot. A POST
+// creates the destination in that source namespace, without a resource name.
+function volumeChecks(op, target) {
+  if (!target) return null
+  const { namespace, name } = target
+  const restore = op === 'restore'
+  return [
+    need('get', restore ? plural.Snapshot : plural.Claim, namespace, name),
+    op === 'expand'
+      ? need('patch', plural.Claim, namespace, name)
+      : need('create', restore ? plural.Claim : plural.Snapshot, namespace),
+  ]
+}
 function StorageView({ item, tab, data, open, choose, act, locked }) {
   const claim =
     tab === 'claims'
@@ -511,13 +542,15 @@ function StorageView({ item, tab, data, open, choose, act, locked }) {
             ])}
           />
           {item.error && <small className="gold">{item.error}</small>}
-          <button
-            disabled={locked || !item.ready}
-            onClick={() => act('restore', item, claim)}
-          >
-            <RotateCcw size={15} />
-            Restore to new claim
-          </button>
+          <Permit checks={volumeChecks('restore', item)}>
+            <button
+              disabled={locked || !item.ready}
+              onClick={() => act('restore', item, claim)}
+            >
+              <RotateCcw size={15} />
+              Restore to new claim
+            </button>
+          </Permit>
           <small>
             {item.claim
               ? 'Source claim name · ' + item.claim
@@ -621,20 +654,24 @@ function StorageView({ item, tab, data, open, choose, act, locked }) {
       {claim && tab !== 'snapshots' && (
         <>
           <div className="tp-wrap">
-            <button
-              disabled={locked || !bound || sc?.expansion === false}
-              onClick={() => act('expand', claim, claim)}
-            >
-              <Expand size={15} />
-              Expand
-            </button>
-            <button
-              disabled={locked || !bound || !data.snapshotAPI}
-              onClick={() => act('snapshot', claim, claim)}
-            >
-              <Camera size={15} />
-              Take snapshot
-            </button>
+            <Permit checks={volumeChecks('expand', claim)}>
+              <button
+                disabled={locked || !bound || sc?.expansion === false}
+                onClick={() => act('expand', claim, claim)}
+              >
+                <Expand size={15} />
+                Expand
+              </button>
+            </Permit>
+            <Permit checks={volumeChecks('snapshot', claim)}>
+              <button
+                disabled={locked || !bound || !data.snapshotAPI}
+                onClick={() => act('snapshot', claim, claim)}
+              >
+                <Camera size={15} />
+                Take snapshot
+              </button>
+            </Permit>
           </div>
           <h3>Pod references · {claim.pods.length}</h3>
           {claim.pods.map((p, i) => (
@@ -682,6 +719,8 @@ function Overlay({ draft, finish, scope, data, call }) {
     return () => d.close()
   }, [])
   const { op, target, claim } = draft
+  const checks = volumeChecks(op, target)
+  const blocked = usePermission(checks)
   const title = {
     expand: 'Expand claim',
     snapshot: 'Take snapshot',
@@ -690,7 +729,7 @@ function Overlay({ draft, finish, scope, data, call }) {
   }[op]
   const submit = async (e) => {
     e.preventDefault()
-    if (busy) return
+    if (busy || blocked) return
     const values = Object.fromEntries(new FormData(e.currentTarget))
     setBusy(true)
     setError('')
@@ -845,9 +884,11 @@ function Overlay({ draft, finish, scope, data, call }) {
             <button type="button" disabled={busy} onClick={() => finish()}>
               Cancel
             </button>
-            <button disabled={busy} className="primary">
-              {busy ? 'Submitting…' : title}
-            </button>
+            <Permit checks={checks}>
+              <button disabled={busy} className="primary">
+                {busy ? 'Submitting…' : title}
+              </button>
+            </Permit>
           </div>
         </form>
       )}
@@ -875,6 +916,38 @@ const resourceFor = {
   volumes: plural.Volume,
   classes: plural.StorageClass,
   snapshots: plural.Snapshot,
+}
+// Each tab can provide useful results independently, even if supporting
+// data such as pods, EndpointSlices, or snapshot classes is unavailable.
+function tabChecks(mode, namespace, resources) {
+  const known = new Set(resources?.map((r) => r.resource))
+  const present = (kind) => !known.size || known.has(kind)
+  const list = (kind) => need('list', kind, namespace)
+  if (mode === 'storage')
+    return {
+      claims: list(plural.Claim),
+      volumes: need('list', plural.Volume),
+      classes: need('list', plural.StorageClass),
+      snapshots: present(plural.Snapshot) && list(plural.Snapshot),
+    }
+  const routes = [
+    'httproutes',
+    'grpcroutes',
+    'tlsroutes',
+    'tcproutes',
+    'udproutes',
+  ]
+    .map((type) => type + '.gateway.networking.k8s.io')
+    .filter(present)
+  return {
+    services: list(plural.Service),
+    policies: list(plural.NetworkPolicy),
+    gateways: present(plural.Gateway) && list(plural.Gateway),
+    unresolved: anyOf(list('ingresses.networking.k8s.io'), ...routes.map(list)),
+  }
+}
+export function topologyRead(mode, namespace, resources) {
+  return anyOf(...Object.values(tabChecks(mode, namespace, resources)))
 }
 const matches = (expected, actual) =>
   key(actual) === key(expected) &&
@@ -946,6 +1019,7 @@ export default function Topology({
   modal,
   obj,
   scope,
+  resources,
   pods = [],
   call,
   notify,
@@ -989,7 +1063,13 @@ export default function Topology({
       browserNamespace ||
       ''
     : scope.namespace
+  const checks = tabChecks(mode, namespace, resources)
+  const reasons = usePermissions(Object.values(checks))
+  const names = Object.keys(checks)
+  const first = names.find((k, i) => checks[k] && !reasons[i])
+  const blocked = !first && (reasons.includes(checking) ? checking : reasons[0])
   useEffect(() => {
+    if (blocked) return
     let active = true
     setState((prev) => ({ ...prev, loading: true }))
     request
@@ -1004,10 +1084,10 @@ export default function Topology({
     return () => {
       active = false
     }
-  }, [mode, context, config, namespace, version])
+  }, [mode, context, config, namespace, version, blocked])
   const data = state.data
   const linked = connected(activeOrigin ? obj : undefined, pods)
-  const initial = tabFor[origin?.kind] || Object.keys(tabs)[0]
+  const initial = tabFor[origin?.kind] || first || names[0]
   const unresolved =
     network &&
     origin &&
@@ -1190,22 +1270,26 @@ export default function Topology({
         >
           <Sparkles size={16} />
         </button>
-        <button
-          title="Refresh"
-          aria-label="Refresh"
-          className="bare icon"
-          disabled={state.loading}
-          onClick={() => reload((n) => n + 1)}
-        >
-          <RefreshCw size={16} />
-        </button>
+        <Permit reason={blocked}>
+          <button
+            title="Refresh"
+            aria-label="Refresh"
+            className="bare icon"
+            disabled={state.loading}
+            onClick={() => reload((n) => n + 1)}
+          >
+            <RefreshCw size={16} />
+          </button>
+        </Permit>
       </div>
       <div className="tp-tabs">
-        {Object.entries(tabs).map(([k, title]) => (
-          <button key={k} aria-pressed={k === tab} onClick={() => choose(k)}>
-            {title}
-            <small>{data?.[k]?.length ?? '·'}</small>
-          </button>
+        {Object.entries(tabs).map(([k, title], i) => (
+          <Permit key={k} reason={reasons[i]}>
+            <button aria-pressed={k === tab} onClick={() => choose(k)}>
+              {title}
+              <small>{data?.[k]?.length ?? '·'}</small>
+            </button>
+          </Permit>
         ))}
       </div>
       <select
@@ -1238,7 +1322,9 @@ export default function Topology({
         key={current}
         aria-busy={!!state.loading}
       >
-        {item ? (
+        {blocked && blocked !== checking ? (
+          <div className="tp-empty">{blocked}</div>
+        ) : item ? (
           network ? (
             <NetworkView
               item={item}

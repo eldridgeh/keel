@@ -24,11 +24,15 @@ import {
   TerminalSquare,
   X,
 } from 'lucide-react'
+import { Permit, need, usePermission, checking } from './Permissions.jsx'
+import { inspectorChecks } from './Inspector.jsx'
 import Wave from './Wave.jsx'
 import './Overview.css'
 
 const keyOf = (o) => o?.metadata?.uid || o?.metadata?.name
 const podName = (o) => o?.metadata?.name
+const logCheck = (p) =>
+  need('get', 'pods', p.metadata.namespace, podName(p), 'log')
 const shortName = (o, owner) => {
   const name = podName(o)
   return name.startsWith(owner + '-') ? name.slice(owner.length + 1) : name
@@ -156,9 +160,20 @@ function useSamples(call, pod, interval, op) {
   const current = useRef(pod)
   current.current = pod
   const uid = keyOf(pod)
+  const blocked = usePermission(
+    pod &&
+      (op === 'metrics'
+        ? need(
+            'get',
+            'pods.metrics.k8s.io',
+            pod.metadata.namespace,
+            podName(pod),
+          )
+        : logCheck(pod)),
+  )
   const [state, setState] = useState({})
   useEffect(() => {
-    if (!uid) return
+    if (!uid || blocked) return
     let cancelled = false,
       timer
     async function poll() {
@@ -236,7 +251,8 @@ function useSamples(call, pod, interval, op) {
       cancelled = true
       clearTimeout(timer)
     }
-  }, [uid, interval, op])
+  }, [uid, interval, op, blocked])
+  if (blocked) return blocked === checking ? {} : { blocked, error: blocked }
   return state.uid === uid ? state : {}
 }
 
@@ -324,12 +340,11 @@ function Spark({ series, field, color, readAt }) {
 }
 
 function Metrics({ pod, call, notify, publish }) {
-  const { series: history = [], error } = useSamples(
-    call,
-    pod,
-    15000,
-    'metrics',
-  )
+  const {
+    series: history = [],
+    error,
+    blocked,
+  } = useSamples(call, pod, 15000, 'metrics')
   const [minutes, range] = useState(15)
   useEffect(() => {
     publish?.({
@@ -358,9 +373,11 @@ function Metrics({ pod, call, notify, publish }) {
       <div className="ov-title">
         <h3>Pod metrics</h3>
         {error ? (
-          <button className="ov-link" onClick={() => notify(error, true)}>
-            Metrics unavailable <CircleAlert size={14} />
-          </button>
+          <Permit reason={blocked}>
+            <button className="ov-link" onClick={() => notify(error, true)}>
+              Metrics unavailable <CircleAlert size={14} />
+            </button>
+          </Permit>
         ) : (
           <span title={current && new Date(current.t).toLocaleString()}>
             {current
@@ -547,23 +564,27 @@ function LogLine({ line }) {
 }
 
 function RecentLogs({ pod, call, openLogs, notify }) {
-  const { lines, error } = useSamples(call, pod, 10000, 'logs')
+  const { lines, error, blocked } = useSamples(call, pod, 10000, 'logs')
   return (
     <section className="ov-card">
       <div className="ov-title">
         <h3>Recent logs</h3>
         <span>{pod.spec?.containers?.[0]?.name} · UTC</span>
-        <button className="ov-link" onClick={openLogs}>
-          Open logs <ArrowUpRight size={15} />
-        </button>
+        <Permit checks={logCheck(pod)}>
+          <button className="ov-link" onClick={openLogs}>
+            Open logs <ArrowUpRight size={15} />
+          </button>
+        </Permit>
       </div>
       <div className="ov-logbox">
         {lines?.length ? (
           lines.map((line, i) => <LogLine line={line} key={i} />)
         ) : error ? (
-          <button className="ov-link" onClick={() => notify(error, true)}>
-            Logs unavailable <CircleAlert size={14} />
-          </button>
+          <Permit reason={blocked}>
+            <button className="ov-link" onClick={() => notify(error, true)}>
+              Logs unavailable <CircleAlert size={14} />
+            </button>
+          </Permit>
         ) : (
           <span>{lines ? 'No lines returned' : 'Reading logs…'}</span>
         )}
@@ -572,7 +593,7 @@ function RecentLogs({ pod, call, openLogs, notify }) {
   )
 }
 
-function Facts({ obj, go }) {
+function Facts({ obj, go, scope }) {
   const meta = obj.metadata
   const { kind } = obj
   const facts = [
@@ -616,9 +637,11 @@ function Facts({ obj, go }) {
       <section className="ov-card">
         <div className="ov-title">
           <h3>Resource details</h3>
-          <button className="ov-link" onClick={() => go('Describe')}>
-            Describe <ArrowUpRight size={15} />
-          </button>
+          <Permit checks={inspectorChecks('Describe', scope, obj)}>
+            <button className="ov-link" onClick={() => go('Describe')}>
+              Describe <ArrowUpRight size={15} />
+            </button>
+          </Permit>
         </div>
         <dl className="ov-facts">
           {facts.map(([key, value]) => (
@@ -679,12 +702,16 @@ function ServiceDialog({ service, call, close, openResource, current }) {
   const [result, setResult] = useState({})
   const { name, namespace } = service.metadata
   const spec = service.spec || {}
+  const denied = usePermission(
+    need('list', 'endpointslices.discovery.k8s.io', namespace),
+  )
   useLayoutEffect(() => {
     const d = dialog.current
     d.showModal()
     return () => d.close()
   }, [])
   useEffect(() => {
+    if (denied) return
     let active = true
     call({
       op: 'list',
@@ -710,8 +737,10 @@ function ServiceDialog({ service, call, close, openResource, current }) {
     return () => {
       active = false
     }
-  }, [name, namespace, call])
-  const { endpoints, error } = result
+  }, [name, namespace, call, denied])
+  const { endpoints, error } = denied
+    ? { error: denied === checking ? '' : denied }
+    : result
   function visit(o) {
     close()
     openResource(o)
@@ -744,12 +773,14 @@ function ServiceDialog({ service, call, close, openResource, current }) {
             {spec.externalName || spec.clusterIP || 'No cluster IP'}
           </span>
           {!current && (
-            <button
-              className="ov-link"
-              onClick={() => visit({ ...service, kind: 'Service' })}
-            >
-              Open service <ArrowUpRight size={15} />
-            </button>
+            <Permit checks={need('list', 'services', namespace)}>
+              <button
+                className="ov-link"
+                onClick={() => visit({ ...service, kind: 'Service' })}
+              >
+                Open service <ArrowUpRight size={15} />
+              </button>
+            </Permit>
           )}
         </div>
         <div>
@@ -788,21 +819,23 @@ function ServiceDialog({ service, call, close, openResource, current }) {
                   <div className="row ov-route" key={i}>
                     <div className="grow">
                       {pod ? (
-                        <button
-                          className="ov-link"
-                          onClick={() =>
-                            visit({
-                              kind: 'Pod',
-                              metadata: {
-                                name: target.name,
-                                namespace,
-                                uid: target.uid,
-                              },
-                            })
-                          }
-                        >
-                          {target.name} <ArrowUpRight size={13} />
-                        </button>
+                        <Permit checks={need('list', 'pods', namespace)}>
+                          <button
+                            className="ov-link"
+                            onClick={() =>
+                              visit({
+                                kind: 'Pod',
+                                metadata: {
+                                  name: target.name,
+                                  namespace,
+                                  uid: target.uid,
+                                },
+                              })
+                            }
+                          >
+                            {target.name} <ArrowUpRight size={13} />
+                          </button>
+                        </Permit>
                       ) : (
                         <strong>{target?.name || e.hostname || address}</strong>
                       )}
@@ -881,7 +914,7 @@ export default function Overview({
             Service ports and endpoints
           </button>
         )}
-        <Facts obj={obj} go={go} />
+        <Facts obj={obj} go={go} scope={scope} />
         {dialog}
       </div>
     )
@@ -912,21 +945,25 @@ export default function Overview({
   const Icon =
     obj.kind === 'Service' ? Network : obj.kind === 'Pod' ? Box : Boxes
   const center = (
-    <button
-      className="ov-node ov-controller"
-      onClick={() => (obj.kind === 'Service' ? setDetails(obj) : go('YAML'))}
-      title={
-        obj.kind === 'Service'
-          ? 'View service endpoints'
-          : 'Inspect ' + owner + ' YAML'
-      }
+    <Permit
+      checks={obj.kind !== 'Service' && inspectorChecks('YAML', scope, obj)}
     >
-      <Icon size={19} />
-      <span>
-        <small>{obj.kind}</small>
-        <strong>{owner}</strong>
-      </span>
-    </button>
+      <button
+        className="ov-node ov-controller"
+        onClick={() => (obj.kind === 'Service' ? setDetails(obj) : go('YAML'))}
+        title={
+          obj.kind === 'Service'
+            ? 'View service endpoints'
+            : 'Inspect ' + owner + ' YAML'
+        }
+      >
+        <Icon size={19} />
+        <span>
+          <small>{obj.kind}</small>
+          <strong>{owner}</strong>
+        </span>
+      </button>
+    </Permit>
   )
   return (
     <div className="ov">
@@ -953,9 +990,11 @@ export default function Overview({
             </div>
           )}
           {obj.kind === 'Deployment' && (
-            <button className="ov-link" onClick={() => go('Revisions')}>
-              <GitCompare size={15} /> Compare revisions
-            </button>
+            <Permit checks={inspectorChecks('Revisions', scope, obj)}>
+              <button className="ov-link" onClick={() => go('Revisions')}>
+                <GitCompare size={15} /> Compare revisions
+              </button>
+            </Permit>
           )}
         </div>
         <div className={'ov-map' + (pages > 1 ? ' ov-paged' : '')}>
@@ -1027,13 +1066,15 @@ export default function Overview({
             {obj.kind === 'Pod' ? (
               <strong title={activeName}>{activeName}</strong>
             ) : (
-              <button
-                className="ov-open-pod"
-                onClick={() => openResource({ ...active, kind: 'Pod' })}
-                title={'Open pod ' + activeName}
-              >
-                {activeName} <ArrowUpRight size={12} />
-              </button>
+              <Permit checks={need('list', 'pods', active.metadata.namespace)}>
+                <button
+                  className="ov-open-pod"
+                  onClick={() => openResource({ ...active, kind: 'Pod' })}
+                  title={'Open pod ' + activeName}
+                >
+                  {activeName} <ArrowUpRight size={12} />
+                </button>
+              </Permit>
             )}
             <span title={info}>
               {info}
@@ -1063,9 +1104,11 @@ export default function Overview({
           >
             <Sparkles size={15} />
           </button>
-          <button className="ov-link" onClick={openLogs}>
-            <TerminalSquare size={15} /> Logs
-          </button>
+          <Permit checks={logCheck(active)}>
+            <button className="ov-link" onClick={openLogs}>
+              <TerminalSquare size={15} /> Logs
+            </button>
+          </Permit>
         </div>
       </section>
       <Metrics
@@ -1081,7 +1124,7 @@ export default function Overview({
         openLogs={openLogs}
         notify={notify}
       />
-      <Facts obj={obj} go={go} />
+      <Facts obj={obj} go={go} scope={scope} />
       {dialog}
     </div>
   )

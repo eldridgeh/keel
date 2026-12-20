@@ -16,14 +16,18 @@ const { outputFiles } = await build({
       import './ui/theme.css'
       import Objects from './ui/Objects.jsx'
       import Topology from './ui/Topology.jsx'
+      import {PermissionsProvider} from './ui/Permissions.jsx'
+      import {allowReview} from './test/fixtures.mjs'
       const app = createRoot(document.getElementById("root"))
       let serial = 0
       window.mount = (mode, obj, namespace) => {
         const Component = ['network','storage'].includes(mode) ? Topology : Objects
         const scope = {context:'demo', namespace:obj?.metadata.namespace || namespace, kind:obj?.kind, name:obj?.metadata.name}
-        app.render(<Component key={++serial} mode={mode} modal={{}} obj={obj} namespace={namespace}
+        app.render(<PermissionsProvider call={allowReview}>
+          <Component key={++serial} mode={mode} modal={{}} obj={obj} namespace={namespace}
           scope={scope} call={a=>window.api({...scope,...a})} notify={()=>{}} refresh={()=>{}}
-          publish={value=>window.focused=value} />)
+          publish={value=>window.focused=value} />
+        </PermissionsProvider>)
       }`,
   },
   bundle: true,

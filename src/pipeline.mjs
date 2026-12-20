@@ -247,7 +247,9 @@ async function review(a, deps, progress) {
     'Review each destination before sending cluster data. vmagent gets nodes/proxy, which grants privileged kubelet access including Pod execution. It watches Pods, nodes, Services and EndpointSlices cluster-wide.',
     'The OpenTelemetry agent runs as UID 0 on Linux and reads Pod logs from /var/log/pods. The in-cluster OTLP receiver accepts instrumented spans without authentication.',
   ]
-  const resources = charts.flatMap((c) => c.resources || [])
+  const resources = charts.flatMap((c) =>
+    (c.resources || []).map((r) => ({ ...r, action: c.data.action })),
+  )
   if (resources.some((r) => r.storage.length))
     warnings.push(
       'Persistent volumes use the default StorageClass. Check available capacity and provisioning.',
@@ -255,6 +257,8 @@ async function review(a, deps, progress) {
   if (!ns)
     resources.unshift({
       kind: 'Namespace',
+      apiVersion: 'v1',
+      action: 'create',
       name: namespace,
       namespace: '',
       storage: [],
@@ -274,9 +278,14 @@ async function review(a, deps, progress) {
     },
   })
   const changes = await Promise.all(objects.map((o) => wiring(a, deps, o)))
-  for (const { kind, metadata } of objects)
+  for (const {
+    body: { kind, metadata, apiVersion },
+    uid,
+  } of changes)
     resources.push({
       kind,
+      apiVersion,
+      action: uid ? 'patch' : 'applyNew',
       namespace: metadata.namespace || '',
       name: metadata.name,
       storage: [],
@@ -287,7 +296,11 @@ async function review(a, deps, progress) {
     metricsStore,
     webhookSecret,
     notifications,
-    components: charts.map((c) => c.data),
+    components: charts.map((c) =>
+      c.expectedRelease
+        ? { ...c.data, revision: c.expectedRelease.revision }
+        : c.data,
+    ),
     rules,
     otlp: otlp(namespace),
     resources,

@@ -12,12 +12,16 @@ const { outputFiles } = await build({
  import React from 'react'
  import {createRoot} from 'react-dom/client'
  import Fleet from './ui/Fleet.jsx'
+ import {PermissionsProvider} from './ui/Permissions.jsx'
+ import {allowReview} from './test/fixtures.mjs'
  import './ui/theme.css'
  const root=createRoot(document.querySelector('#root')),modal={}
  let generation=0
- window.mount=()=>root.render(<Fleet key={++generation} modal={modal} mode="overview"
+ window.mount=()=>root.render(<PermissionsProvider call={allowReview}>
+  <Fleet key={++generation} modal={modal} mode="overview"
   scope={{context:'demo'}} publish={value=>window.focused=value}
-  call={api} refresh={()=>{}} notify={e=>console.error(e.message)} />)
+  call={api} refresh={()=>{}} notify={e=>console.error(e.message)} />
+ </PermissionsProvider>)
  `,
   },
   bundle: true,
@@ -111,6 +115,8 @@ try {
     )
   await mount()
   await click(/Problems/)
+  // Lazy permission checks start when the row enters this narrow viewport.
+  await button('Why?').scrollIntoViewIfNeeded()
   await click('Why?')
   await page.getByText(/Queue batch/).waitFor()
   await click('Volumes')
