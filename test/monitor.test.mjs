@@ -139,15 +139,27 @@ fs.writeFileSync(${JSON.stringify(report)},JSON.stringify({args,bytes:fs.readFil
       source: 'https://local.invalid',
       sha256: createHash('sha256').update('package').digest('hex'),
       exclusions: ['alertmanager'],
+      id: 'prometheus',
+      chart: 'prometheus',
+      version: '1.0.0',
     }
     for (const op of [
       'monitor.preview',
       'monitor.install',
       'monitor.upgrade',
     ]) {
-      await pinnedChart({ ...input, op }, chart, 'v1.35.1')
+      const expectedRelease = {
+        revision: 2,
+        status: 'failed',
+        updated: '2026-12-19',
+        values: {
+          keelPipeline: { namespace: input.namespace, component: 'prometheus' },
+        },
+      }
+      await pinnedChart({ ...input, op, expectedRelease }, chart, 'v1.35.1')
       const { args, bytes, values } = JSON.parse(await readFile(report, 'utf8'))
       assert.equal(bytes, 'package')
+      assert.equal(args.includes('--post-renderer'), op === 'monitor.upgrade')
       assert.equal(values, input.values)
       assert.deepEqual(args.slice(0, 2), [
         op === 'monitor.preview' ? 'template' : op.split('.')[1],

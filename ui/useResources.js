@@ -42,6 +42,7 @@ function append(prev, page, kind) {
 export default function useResources({
   key,
   connected,
+  binding,
   config,
   context,
   kind,
@@ -70,6 +71,7 @@ export default function useResources({
     if (!connected) return
     const state = {
       args: {
+        binding,
         config,
         context,
         kind,

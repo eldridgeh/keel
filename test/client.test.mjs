@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { once } from 'node:events'
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, rm, writeFile, readFile, stat } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { delimiter, join } from 'node:path'
@@ -8,6 +8,9 @@ import test from 'node:test'
 import {
   api,
   contexts,
+  openConfig,
+  withBinding,
+  withPinnedConfig,
   kube,
   pathFor,
   resource,
@@ -243,4 +246,34 @@ test('the SDK shares one asynchronous credential helper across concurrent reques
   ])
   assert.match(one, /^Bearer fixture-\d+$/)
   assert.equal(one, two)
+})
+
+test('Helm receives a private snapshot for each source file, including relative credentials, and removes it on failure', async (t) => {
+  const { config } = await fixture(t, (_, res) => res.end('{}'))
+  const [one, two] = config.split(delimiter)
+  const { binding } = await openConfig(config)
+  let copies
+  await withBinding(binding, async () => {
+    await assert.rejects(
+      withPinnedConfig(config, async (pinned) => {
+        copies = pinned.split(delimiter)
+        assert.equal(copies.length, 2)
+        if (process.platform !== 'win32')
+          assert.equal((await stat(copies[0])).mode & 0o077, 0)
+        const old = JSON.parse(await readFile(one, 'utf8'))
+        await writeFile(one, '{}')
+        assert.deepEqual(JSON.parse(await readFile(copies[0], 'utf8')), old)
+        const second = JSON.parse(await readFile(copies[1], 'utf8'))
+        assert.equal(second.users[0].user.tokenFile, join(two, '..', 'bearer'))
+        throw Error('Helm fixture stopped')
+      }),
+      /Helm fixture stopped/,
+    )
+    await assert.rejects(
+      withPinnedConfig(config, () => assert.fail('must not run')),
+      /Kubeconfig changed/,
+    )
+  })
+  for (const path of copies)
+    await assert.rejects(stat(path), { code: 'ENOENT' })
 })

@@ -88,8 +88,17 @@ function fixture() {
           revision: 0,
         }
         releases.push(record)
-      } else assert.equal(a.op, 'monitor.upgrade')
+      } else {
+        assert.equal(a.op, 'monitor.upgrade')
+        assert.deepEqual(a.expectedRelease, {
+          revision: record.revision,
+          status: record.status,
+          updated: record.updated,
+          values: parse(record.values),
+        })
+      }
       record.revision++
+      record.updated = 'rev-' + record.revision
       record.values = a.values
       if (state.fail === chart.id) {
         record.status = 'failed'

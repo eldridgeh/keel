@@ -108,6 +108,9 @@ test(
       panels: { handle: (name, fn) => (panel = fn) },
       log: console.error,
     })
+    const bindingFor = async (config) =>
+      JSON.parse((await panel({ op: 'contexts', config })).packed).binding
+    const binding = await bindingFor('')
     const scope = {
       context: 'sample',
       namespace: 'cart',
@@ -118,6 +121,7 @@ test(
       (
         await panel({
           op: 'save',
+          binding,
           view: 'Timeline',
           viewNamespace: 'cart',
           ...scope,
@@ -232,7 +236,8 @@ test(
     assert.equal(catalog.components.filter((x) => x.chart).length, 8)
     assert.deepEqual((await call('keel_fleet_summary', { context })).nodes, [])
     const worker = JSON.parse(
-      (await panel({ op: 'monitor.catalog', config: cfg, context })).packed,
+      (await panel({ op: 'monitor.catalog', config: cfg, context, binding }))
+        .packed,
     )
     assert.deepEqual(worker, catalog)
     const extra = await client.callTool({
@@ -247,7 +252,14 @@ test(
     assert.equal(invalid.isError, true)
     const replacement = join(home, 'new kubeconfig')
     await writeFile(replacement, await readFile(cfg))
-    await panel({ op: 'save', ...scope, config: replacement, ns: 'cart' })
+    const next = await bindingFor(replacement)
+    await panel({
+      op: 'save',
+      ...scope,
+      config: replacement,
+      ns: 'cart',
+      binding: next,
+    })
     let blocked = await client.callTool({ name: 'keel_get', arguments: scope })
     assert.equal(blocked.isError, true)
     assert.match(blocked.content[0].text, /keel_selection/)
@@ -257,10 +269,23 @@ test(
     blocked = await client.callTool({ name: 'keel_get', arguments: scope })
     assert.equal(blocked.isError, true)
     assert.match(blocked.content[0].text, /Kubeconfig changed/)
+    const stale = await panel({
+      op: 'save',
+      ...scope,
+      config: replacement,
+      binding: next,
+    })
+    assert.equal(stale.changed, true)
+    assert.equal(
+      (await client.callTool({ name: 'keel_selection', arguments: {} }))
+        .isError,
+      true,
+    )
     await panel({
       op: 'save',
       ...scope,
       config: replacement,
+      binding: await bindingFor(replacement),
       kind: 'nodes',
       name: 'node-a',
       ns: '',

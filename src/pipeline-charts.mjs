@@ -266,5 +266,13 @@ export async function planChart(
     webhookSecret,
     owned,
     revision: current?.revision,
+    expectedRelease: owned
+      ? {
+          revision: Number(current.revision),
+          updated: current.updated,
+          status: current.status,
+          values: previous,
+        }
+      : undefined,
   }
 }

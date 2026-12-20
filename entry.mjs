@@ -10,9 +10,10 @@ export default async function start(orca) {
     .call('storage.get', { key: 'navigation' })
     .catch(() => null)
   try {
-    await remember(saved?.value || {})
     await prepare(fileURLToPath(new URL('./mcp.mjs', import.meta.url)))
+    await remember(saved?.value?.binding ? saved.value : {})
   } catch {
+    await remember({}).catch(() => {})
     orca.log(
       'Could not initialize the Keel MCP launcher. Check the host profile directory.',
     )

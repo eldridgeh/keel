@@ -56,7 +56,8 @@ const initial = {
   podView: null,
 }
 const empty = { pods: [], services: [] }
-const uid = (s) => JSON.stringify([s.config, s.context, s.kind, s.namespace])
+const uid = (s) =>
+  JSON.stringify([s.binding, s.config, s.context, s.kind, s.namespace])
 const nameOf = (o) => o.metadata.name
 const errorText = (e) => String(e?.message || e)
 const darkDefault = () =>
@@ -143,14 +144,29 @@ function App() {
     [],
   )
   const close = useCallback(() => show(null), [])
-  const { config, context, kind, namespace, attention, filter, tab } = nav
+  const { binding, config, context, kind, namespace, attention, filter, tab } =
+    nav
+  const [expired, expire] = useState(false)
+  useEffect(() => {
+    const changed = (e) => {
+      if (e.detail !== binding || expired) return
+      expire(true)
+      notify(
+        'Kubeconfig changed. Open Kubeconfig and select Load contexts to reconnect.',
+        true,
+      )
+    }
+    window.addEventListener('keel:configChanged', changed)
+    return () => window.removeEventListener('keel:configChanged', changed)
+  }, [binding, expired, notify])
   const type =
     resources.find((x) => x.resource === kind) ||
     basics.find((x) => x.resource === kind)
   const key = uid(nav)
   const { list, busy, more, loadMore, polling, visible } = useResources({
     key,
-    connected,
+    connected: connected && !expired,
+    binding,
     config,
     context,
     kind,
@@ -186,8 +202,15 @@ function App() {
     ns = obj?.metadata.namespace || ''
   const targetKey = key + ':' + (obj ? identity(obj) : '')
   const scope = useMemo(
-    () => ({ config, context, kind, name, namespace: obj ? ns : namespace }),
-    [config, context, kind, name, ns, namespace, !!obj],
+    () => ({
+      binding,
+      config,
+      context,
+      kind,
+      name,
+      namespace: obj ? ns : namespace,
+    }),
+    [binding, config, context, kind, name, ns, namespace, !!obj],
   )
   const call = useCallback((a) => run({ ...scope, ...a }), [scope])
   const { pods, services } = links.key === targetKey ? links : empty
@@ -258,7 +281,7 @@ function App() {
     async (path, saved = {}, text) => {
       const result = text
         ? await run({ op: 'importConfig', text })
-        : await run({ op: 'contexts', config: path })
+        : await run({ op: 'contexts', config: path, binding: saved.binding })
       if (text) path = result.config
       if (!result.contexts?.length)
         throw Error(
@@ -268,11 +291,13 @@ function App() {
         result.contexts.find((x) => x.name === saved.context) ||
         result.contexts.find((x) => x.name === result.current) ||
         result.contexts[0]
+      expire(false)
       setContexts(result.contexts)
       history.current = []
       setNav({
         ...initial,
         ...(chosen.name === saved.context ? saved : {}),
+        binding: result.binding,
         config: path,
         context: chosen.name,
         namespace:
@@ -308,7 +333,7 @@ function App() {
     setNamespaces([])
     setResources(basics)
     for (const op of ['namespaces', 'resources']) {
-      run({ op, config, context })
+      run({ op, binding, config, context })
         .then((rows) => {
           if (!alive) return
           if (op === 'namespaces') setNamespaces(rows.sort())
@@ -326,16 +351,17 @@ function App() {
     return () => {
       alive = false
     }
-  }, [connected, config, context])
+  }, [connected, binding, config, context])
   const hasMore = list.key === key && !!list.cursor && !list.error
   useEffect(() => {
-    if (!hasMore || busy || more || modal) return
+    if (expired || !hasMore || busy || more || modal) return
     if ((nav.name && !obj) || !items.length) return loadMore()
     if ((filter || attention) && filtered.length < 50) {
       const timer = setTimeout(loadMore, 130)
       return () => clearTimeout(timer)
     }
   }, [
+    expired,
     hasMore,
     more,
     busy,
@@ -378,7 +404,15 @@ function App() {
   }, [targetKey, obj, call, notify])
   useEffect(() => {
     const feed = links.feed
-    if (!auto || !visible || modal || !feed || links.key !== targetKey) return
+    if (
+      expired ||
+      !auto ||
+      !visible ||
+      modal ||
+      !feed ||
+      links.key !== targetKey
+    )
+      return
     const state = { ...feed, args: { ...scope, ...feed.args } }
     let timer
     const stop = subscribe(
@@ -399,14 +433,15 @@ function App() {
       clearTimeout(timer)
       stop()
     }
-  }, [auto, visible, modal, links.feed, targetKey, scope, refresh])
+  }, [expired, auto, visible, modal, links.feed, targetKey, scope, refresh])
   const outstanding = key !== list.key || (!obj && hasMore)
-  const stale = key === list.key && !!list.error
+  const stale = expired || (key === list.key && !!list.error)
   useEffect(() => {
-    if (!connected) return
+    if (!connected || expired) return
     const save = () =>
       run({
         op: 'save',
+        binding,
         focus,
         loading: outstanding,
         stale,
@@ -423,6 +458,7 @@ function App() {
       }).catch((e) => notify(e, true))
     saving.current = saving.current.then(save)
   }, [
+    expired,
     focusKey,
     outstanding,
     stale,
@@ -833,7 +869,7 @@ function App() {
                     </span>
                   )}
                   {rev && <span>Revision {rev}</span>}
-                  {list.error && ready && <span className="gold">Stale</span>}
+                  {stale && ready && <span className="gold">Stale</span>}
                 </div>
               </div>
               {obj && (
@@ -940,20 +976,20 @@ function App() {
       )}
       <footer className="row">
         <i
-          className={
-            'dot ' + (connected && ready && !list.error ? 'green' : 'gold')
-          }
+          className={'dot ' + (connected && ready && !stale ? 'green' : 'gold')}
         />
         <span>
-          {connected
-            ? busy
-              ? 'Refreshing'
-              : list.error
-                ? 'Refresh failed'
-                : list.time
-                  ? 'Updated ' + list.time.toLocaleTimeString()
-                  : 'Connecting'
-            : 'Keel for Kubernetes'}
+          {expired
+            ? 'Reconnect kubeconfig'
+            : connected
+              ? busy
+                ? 'Refreshing'
+                : list.error
+                  ? 'Refresh failed'
+                  : list.time
+                    ? 'Updated ' + list.time.toLocaleTimeString()
+                    : 'Connecting'
+              : 'Keel for Kubernetes'}
         </span>
         <div className="grow" />
         {connected && (
@@ -964,12 +1000,13 @@ function App() {
             <button
               className="bare"
               aria-label="Auto refresh"
-              aria-pressed={auto}
+              disabled={expired}
+              aria-pressed={auto && !expired}
               onClick={() => watch(!auto)}
             >
               {auto ? <Pause size={14} /> : <Clock size={14} />}{' '}
               {auto
-                ? modal
+                ? modal || expired
                   ? 'Paused'
                   : polling
                     ? 'Every 15s'
@@ -978,9 +1015,9 @@ function App() {
             </button>
             <Icon
               icon={RefreshCw}
-              label="Refresh"
-              disabled={busy}
-              onClick={refresh}
+              label={expired ? 'Reconnect' : 'Refresh'}
+              disabled={busy && !expired}
+              onClick={expired ? tools('config') : refresh}
             />
           </>
         )}

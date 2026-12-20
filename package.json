@@ -1,13 +1,13 @@
 {
   "name": "keel-kubernetes",
   "private": true,
-  "version": "1.2.0",
+  "version": "1.2.1",
   "license": "Apache-2.0",
   "type": "module",
   "scripts": {
     "build": "node build.mjs",
     "test": "node --test test/*.test.mjs",
-    "test:ui": "node test/browser.mjs && node test/views.mjs && node test/setup.mjs && node test/objects-ui.mjs && node test/telemetry-views.mjs && node test/fleet-ui.mjs && node test/paging.mjs"
+    "test:ui": "node test/browser.mjs && node test/views.mjs && node test/setup.mjs && node test/objects-ui.mjs && node test/telemetry-views.mjs && node test/fleet-ui.mjs && node test/paging.mjs && node test/binding.mjs"
   },
   "dependencies": {
     "@kubernetes/client-node": "2.0.3",

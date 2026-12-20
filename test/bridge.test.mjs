@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import activate, { deactivate } from '../main.mjs'
+import { configStamp } from '../src/client.mjs'
+import { fileURLToPath } from 'node:url'
 import { run } from '../ui/bridge.js'
 import { health, handoff } from '../ui/model.js'
 
@@ -33,23 +35,27 @@ test('real worker round trips multi-page UTF-8, filters settings and reports err
     delete globalThis.orca
   })
   assert.deepEqual(await run({ op: 'settings' }), {})
-  const config = '雪🚢\n"'.repeat(40233)
+  const config = fileURLToPath(import.meta.url)
+  const binding = await configStamp(config)
+  const bigName = '雪🚢\n"'.repeat(40233)
   await run({
     op: 'save',
     config,
+    binding,
     text: 'not a navigation setting',
     context: 'k3s',
     kind: 'pods',
-    name: 'test',
+    name: bigName,
     namespace: 'qa',
     ns: 'qa',
     theme: 'dark',
   })
   const result = await run({ op: 'settings' })
   assert.equal(result.config, config)
+  assert.equal(result.name, bigName)
   assert.equal(result.text, undefined)
   await assert.rejects(run({ op: 'more', id: 'never' }), /expired/)
-  await assert.rejects(run({ op: 'unknown' }), /Unknown/)
+  await assert.rejects(run({ op: 'unknown', config, binding }), /Unknown/)
 })
 test('Secret handoffs omit evidence and unrecognized CRD conditions remain renderable', () => {
   const obj = {

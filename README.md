@@ -22,6 +22,8 @@ The [official Kubernetes JavaScript SDK](https://github.com/kubernetes-client/ja
 
 Use **Cluster tools → Kubeconfig**. Leave the path blank for the usual default, `~/.kube/config`. A host path can point to one file or a path list separated by colons on macOS and Linux or semicolons on Windows. Keel supplies the context and namespace per operation. It leaves your current context alone.
 
+If a kubeconfig on disk changes, Keel marks the view stale and stops new cluster operations. Confirm the file and choose **Kubeconfig → Load contexts**. Old dialogs and queued actions cannot follow the changed path to another cluster. Each Helm command uses private temporary copies of the selected files so it sees the same settings even if the originals change during startup. Keel removes those copies when the command finishes.
+
 **Import a copy** accepts pasted YAML and saves a separate file under `~/.kube/keel/` on the Orca host. On POSIX systems the file is created with mode 0600. The import stays there until you remove that file. Use embedded certificates or absolute paths. Credentials, helpers and network routes must work on that host, including inside a VM. Orca filters the worker environment, so interactive shell exports such as cloud credentials may be absent. Only use trusted configurations because they can execute credential helpers.
 
 A self-contained config with a bearer token or client certificate works directly. If your config uses an external login command, the specified helper and login must already work on the host. For example, an [EKS exec config](https://docs.aws.amazon.com/eks/latest/userguide/create-kubeconfig.html) that invokes `aws eks get-token` requires the AWS CLI. A k3s config copied from another machine needs a reachable server address and a matching certificate.
@@ -78,7 +80,7 @@ Open **Monitoring** to discover sources using the current Kubernetes connection.
 | Traces | Applications send OTLP spans to the in-cluster collector Service, which forwards them to VictoriaTraces. The panel shows the endpoint and protocol for instrumentation. |
 | Alerts | vmalert evaluates six rules for failing or missing scrapes, unhealthy nodes, crash loops, unavailable replicas and throttling. Alertmanager can use an existing Secret in the target namespace with a `url` key. Without a receiver, alerts remain visible in the cluster. External Alertmanager routing is left alone. |
 
-**Install monitoring** starts a background job. Closing the dialog leaves the worker running. **View last run** recovers progress in the same worker. After a partial install, review the current cluster again. **Check ingestion** distinguishes ready workloads from recent metrics, Pod logs, spans and healthy rules. An application must emit traces for the span check to pass. These checks do not send a test notification. Individual Helm releases and Keel-managed collectors are separate resources. Removing a release leaves the collectors and any retained volumes in place.
+**Install monitoring** starts a background job. Closing the dialog leaves the worker running. **View last run** recovers progress in the same worker. A repair checks the live Helm release again during rendering. If its revision, status, chart or values have changed, Keel stops before applying that repair. Review the current cluster again after a partial installation. **Check ingestion** distinguishes ready workloads from recent metrics, Pod logs, spans and healthy rules. An application must emit traces for the span check to pass. These checks do not send a test notification. Individual Helm releases and Keel-managed collectors are separate resources. Removing a release leaves the collectors and any retained volumes in place.
 
 **Cluster access and storage.** Setup inspects workloads and Helm release metadata across namespaces. New stores are single-node deployments and need suitable storage where the chart requests a PVC. Automatic wiring expects internal, selector-backed HTTP Services. vmagent has cluster-wide discovery and [privileged kubelet access through nodes/proxy](https://kubernetes.io/docs/concepts/security/rbac-good-practices/#access-to-kubelet-api), which can permit Pod execution. The collector runs as UID 0 with a read-only mount of `/var/log/pods` on Linux nodes. The internal OTLP receiver accepts unauthenticated traffic. Consider cluster access, log sensitivity and network reachability when reviewing the plan.
 
@@ -146,6 +148,6 @@ orca plugin release-entry .
 
 ## Publishing
 
-The community directory indexes a public repository with the `orca-plugin` topic and a version tag matching the manifest. This version corresponds to `v1.2.0`. See [Orca's listing requirements](https://orca.dev/plugins/add) and [Keel's listing status](https://orca.dev/plugins/eldridgeh/keel).
+The community directory indexes a public repository with the `orca-plugin` topic and a version tag matching the manifest. This version corresponds to `v1.2.1`. See [Orca's listing requirements](https://orca.dev/plugins/add) and [Keel's listing status](https://orca.dev/plugins/eldridgeh/keel).
 
 [Apache License 2.0](LICENSE)

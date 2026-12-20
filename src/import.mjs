@@ -2,7 +2,7 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { mkdir, writeFile, unlink } from 'node:fs/promises'
-import { cluster } from './cluster.mjs'
+import { openConfig } from './client.mjs'
 
 // An explicit import is a copy. Never overwrite the default file or store
 // kubeconfig bytes in the plugin settings. Keep parse errors free of input.
@@ -14,7 +14,7 @@ export async function importConfig(text) {
   const config = join(folder, randomUUID() + '.yaml')
   await writeFile(config, text, { flag: 'wx', mode: 0o600 })
   try {
-    const result = await cluster({ op: 'contexts', config })
+    const result = await openConfig(config)
     if (!result.contexts.length) throw Error()
     return { config, ...result }
   } catch {

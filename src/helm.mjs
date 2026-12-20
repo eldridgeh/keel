@@ -8,7 +8,8 @@ import { homedir, tmpdir } from 'node:os'
 import { delimiter, isAbsolute, join, resolve } from 'node:path'
 import { promisify } from 'node:util'
 import { gunzip, inflateRaw } from 'node:zlib'
-import { checkBinding } from './client.mjs'
+import { fileURLToPath } from 'node:url'
+import { checkBinding, withPinnedConfig } from './client.mjs'
 
 const version = 'v3.22.2'
 // First digest from https://github.com/helm/helm/releases/tag/v3.22.2
@@ -200,7 +201,12 @@ function kubeEnv(config) {
   const paths = files.map((path) =>
     /^~[\\/]/.test(path) ? join(homedir(), path.slice(2)) : resolve(path),
   )
-  return { ...process.env, KUBECONFIG: paths.join(delimiter) }
+  const env = { ...process.env, KUBECONFIG: paths.join(delimiter) }
+  // Helm environment overrides must not redirect a selected context or
+  // replace its credentials or TLS settings.
+  for (const key of Object.keys(env))
+    if (/^HELM_KUBE/i.test(key)) delete env[key]
+  return env
 }
 const id = (s, label = 'Name') => {
   if (typeof s !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(s))
@@ -222,41 +228,47 @@ function number(n, max = 65535) {
     throw Error('Enter a number between 1 and ' + max)
   return String(+n)
 }
-async function invoke(a, args, stdin = '') {
-  const env = kubeEnv(a.config)
+async function invoke(a, args, stdin = '', repair) {
   const signal = life.signal
   const program = await executable(signal)
   await checkBinding(a.config)
-  signal.throwIfAborted()
-  return new Promise((resolve, reject) => {
-    const cmd = execFile(
-      program,
-      args,
-      {
-        env,
-        timeout: 70000,
-        maxBuffer: 640 * 1024,
-        windowsHide: true,
-      },
-      (err, out, stderr) => {
-        commands.delete(cmd)
-        if (!err) return resolve(out)
-        const msg =
-          err.code === 'ENOENT'
-            ? program + ' was not found on the Orca host.'
-            : err.killed
-              ? program +
-                ' stopped or timed out. Check current state before repeating a change.'
-              : err.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER'
-                ? 'Response too large for this panel.'
-                : stderr.trim().slice(-1200) ||
-                  program + ' exited with status ' + err.code
-        reject(Error(msg))
-      },
-    )
-    commands.add(cmd)
-    cmd.stdin?.on('error', () => {}) // EPIPE if the CLI exits before reading stdin
-    cmd.stdin?.end(stdin)
+  return withPinnedConfig(a.config, (config) => {
+    const env = kubeEnv(config)
+    if (repair) {
+      env.ELECTRON_RUN_AS_NODE = '1'
+      env.KEEL_REPAIR = JSON.stringify({ program, ...repair })
+    }
+    signal.throwIfAborted()
+    return new Promise((resolve, reject) => {
+      const cmd = execFile(
+        program,
+        args,
+        {
+          env,
+          timeout: 70000,
+          maxBuffer: 640 * 1024,
+          windowsHide: true,
+        },
+        (err, out, stderr) => {
+          commands.delete(cmd)
+          if (!err) return resolve(out)
+          const msg =
+            err.code === 'ENOENT'
+              ? program + ' was not found on the Orca host.'
+              : err.killed
+                ? program +
+                  ' stopped or timed out. Check current state before repeating a change.'
+                : err.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER'
+                  ? 'Response too large for this panel.'
+                  : stderr.trim().slice(-1200) ||
+                    program + ' exited with status ' + err.code
+          reject(Error(msg))
+        },
+      )
+      commands.add(cmd)
+      cmd.stdin?.on('error', () => {}) // EPIPE if the CLI exits before reading stdin
+      cmd.stdin?.end(stdin)
+    })
   })
 }
 export async function helm(a) {
@@ -344,8 +356,8 @@ export async function monitorReleases(a) {
       ]),
     )
     if (!Array.isArray(page)) throw Error('Unable to list Helm releases.')
-    for (const { namespace, name, status, chart, revision } of page)
-      releases.push({ namespace, name, status, chart, revision })
+    for (const { namespace, name, status, chart, revision, updated } of page)
+      releases.push({ namespace, name, status, chart, revision, updated })
     if (page.length < limit)
       return releases.filter((r) => r.status !== 'uninstalled')
   }
@@ -396,7 +408,41 @@ export async function pinnedChart(a, chart, kubeVersion) {
         a.values,
       )
     if (a.op === 'monitor.upgrade') {
-      await invoke(a, ['upgrade', ...args, '--reset-values'], a.values)
+      const expected = a.expectedRelease
+      if (
+        !expected ||
+        !Number.isSafeInteger(expected.revision) ||
+        expected.revision < 1 ||
+        !expected.updated ||
+        !['deployed', 'failed'].includes(expected.status) ||
+        expected.values?.keelPipeline?.component !== chart.id ||
+        expected.values?.keelPipeline?.namespace !== a.namespace
+      )
+        throw Error(
+          'Missing reviewed Helm release. Review monitoring setup again.',
+        )
+      const guard = fileURLToPath(
+        new URL('./repair-guard.mjs', import.meta.url),
+      )
+      await invoke(
+        a,
+        [
+          'upgrade',
+          ...args,
+          '--reset-values',
+          '--post-renderer',
+          process.execPath,
+          '--post-renderer-args=' + guard,
+        ],
+        a.values,
+        {
+          context: a.context,
+          namespace: a.namespace,
+          release: a.release,
+          chart: chart.chart + '-' + chart.version,
+          expected,
+        },
+      )
       return
     }
     if (a.op !== 'monitor.install') throw Error('Unknown chart operation.')

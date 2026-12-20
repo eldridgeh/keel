@@ -1,3 +1,4 @@
+import { openConfig, verifyBinding, withBinding } from './src/client.mjs'
 import { feature } from './src/features.mjs'
 import { cleanupHelm } from './src/helm.mjs'
 import { importConfig } from './src/import.mjs'
@@ -9,6 +10,25 @@ import { targets, send } from './src/agents.mjs'
 const key = 'navigation'
 async function route(a, orca, remember) {
   switch (a.op) {
+    case 'contexts':
+      return openConfig(a.config, a.binding)
+    case 'importConfig':
+    case 'settings':
+    case 'stopWatch':
+    case 'ops.closeShell':
+    case 'ops.stop':
+    case 'ops.forwards':
+    case 'targets':
+      return dispatch(a, orca, remember)
+  }
+  if (!a.binding) throw Error('Open Kubeconfig and load contexts to connect.')
+  return withBinding(a.binding, async () => {
+    await verifyBinding(a.config)
+    return dispatch(a, orca, remember)
+  })
+}
+async function dispatch(a, orca, remember) {
+  switch (a.op) {
     case 'importConfig':
       return importConfig(a.text)
     case 'settings':
@@ -18,7 +38,17 @@ async function route(a, orca, remember) {
       const { config, context, namespace, kind, name, ns, theme, uid } = a
       await orca.host.call('storage.set', {
         key,
-        value: { config, context, namespace, kind, name, ns, theme, uid },
+        value: {
+          config,
+          context,
+          namespace,
+          kind,
+          name,
+          ns,
+          theme,
+          uid,
+          binding: a.binding,
+        },
       })
       await orca.host
         .call('statusBar.update', {
@@ -79,7 +109,10 @@ export default function activate(orca, remember) {
       const a = input.op === 'finish' ? JSON.parse(take(input.id, 'in')) : input
       return page(JSON.stringify((await route(a, orca, remember)) ?? null))
     } catch (e) {
-      return { failure: String(e?.message || e).slice(0, 8000) }
+      return {
+        failure: String(e?.message || e).slice(0, 8000),
+        ...(e.code === 'KEEL_CONFIG_CHANGED' ? { changed: true } : {}),
+      }
     }
   })
 }

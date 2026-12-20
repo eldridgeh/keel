@@ -307,7 +307,7 @@ async function review(a, deps, progress) {
     ns?.metadata.uid,
     { ...plan, warnings: undefined },
     changes,
-    charts.map((c) => [c.endpoint, c.revision, c.values]),
+    charts.map((c) => [c.endpoint, c.revision, c.values, c.expectedRelease]),
   ])
   return { plan, charts, changes, createNamespace: !ns, info }
 }
@@ -395,7 +395,7 @@ async function install(a, deps, job) {
     })
     job.completed.push(job.step)
   }
-  for (const { data, chart, values } of charts) {
+  for (const { data, chart, values, expectedRelease } of charts) {
     if (data.action === 'reuse') continue
     await checkContext()
     const repair = data.action === 'repair'
@@ -406,6 +406,7 @@ async function install(a, deps, job) {
         op: repair ? 'monitor.upgrade' : 'monitor.install',
         release: data.release,
         values,
+        expectedRelease,
         createNamespace: false,
       },
       chart,

@@ -1,10 +1,10 @@
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { createHash } from 'node:crypto'
 import { KubeConfig } from '@kubernetes/client-node/dist/config.js'
-import { readFile, stat } from 'node:fs/promises'
+import { readFile, stat, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { request as http } from 'node:http'
 import { request as https } from 'node:https'
-import { homedir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
 import { delimiter, dirname, join, resolve } from 'node:path'
 import { parse } from 'yaml'
 
@@ -145,14 +145,92 @@ export async function configStamp(config) {
 export function withBinding(stamp, action) {
   return binding.run(stamp, action)
 }
+function changed() {
+  return Object.assign(
+    Error(
+      'Kubeconfig changed or became unavailable. Open Kubeconfig and select Load contexts to reconnect.',
+    ),
+    { code: 'KEEL_CONFIG_CHANGED' },
+  )
+}
+
 export async function verifyBinding(config) {
-  const signature = await configStamp(config)
   const expected = binding.getStore()
-  if (expected && expected !== signature)
-    throw Error(
-      'Kubeconfig changed. Refresh Keel and read keel_selection again.',
-    )
+  let signature
+  try {
+    signature = await configStamp(config)
+  } catch (e) {
+    if (expected) throw changed()
+    throw e
+  }
+  if (expected && expected !== signature) throw changed()
   return signature
+}
+
+// Check both sides of discovery. An old panel, dialog or queued request must
+// keep its own binding, even when another panel opens the same path again.
+export async function openConfig(config, expected) {
+  const stamp = expected
+    ? await withBinding(expected, () => verifyBinding(config))
+    : await configStamp(config)
+  return withBinding(stamp, async () => {
+    const result = await contexts(config)
+    await verifyBinding(config)
+    return { ...result, binding: stamp }
+  })
+}
+
+// Helm reopens KUBECONFIG itself. A pre-spawn stat alone cannot keep that
+// child process on the same server if the original path is replaced.
+function snapshot(source, file) {
+  if (!source.trim()) return ''
+  try {
+    const data = parse(source)
+    const absolute = (path) => resolve(dirname(file), path)
+    for (const { cluster } of data.clusters || []) {
+      if (cluster?.['certificate-authority'])
+        cluster['certificate-authority'] = absolute(
+          cluster['certificate-authority'],
+        )
+    }
+    for (const { user } of data.users || []) {
+      if (!user) continue
+      for (const field of [
+        'client-certificate',
+        'client-key',
+        'tokenFile',
+        'token-file',
+      ]) {
+        if (user[field]) user[field] = absolute(user[field])
+      }
+      if (user.exec?.command && /[\\/]/.test(user.exec.command))
+        user.exec.command = absolute(user.exec.command)
+    }
+    return JSON.stringify(data)
+  } catch {
+    throw Error(
+      'Cannot prepare the selected kubeconfig for Helm. Check its format.',
+    )
+  }
+}
+
+export async function withPinnedConfig(config, action) {
+  if (!binding.getStore()) return action(config)
+  await verifyBinding(config)
+  const dir = await mkdtemp(join(tmpdir(), 'keel-config-'))
+  try {
+    const copies = []
+    for (const file of paths(config)) {
+      const path = join(dir, String(copies.length) + '.json')
+      const copy = snapshot(await readFile(file, 'utf8'), file)
+      await writeFile(path, copy, { mode: 0o600, flag: 'wx' })
+      copies.push(path)
+    }
+    await verifyBinding(config)
+    return await action(copies.join(delimiter))
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
 }
 
 export async function kube(a) {

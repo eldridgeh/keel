@@ -22,7 +22,11 @@ await writeFile('panel.html', html)
 // Package the Node side too. Worker and stdio are independent entry points
 // that share the same client, avoiding two copies of the Kubernetes SDK.
 const runtime = await build({
-  entryPoints: { worker: 'entry.mjs', mcp: 'mcp.mjs' },
+  entryPoints: {
+    worker: 'entry.mjs',
+    mcp: 'mcp.mjs',
+    'repair-guard': 'src/repair-guard.mjs',
+  },
   bundle: true,
   splitting: true,
   platform: 'node',

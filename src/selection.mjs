@@ -9,7 +9,7 @@ import {
 import { randomUUID, createHash } from 'node:crypto'
 import { homedir } from 'node:os'
 import { join, delimiter } from 'node:path'
-import { paths, configStamp } from './client.mjs'
+import { paths, verifyBinding, withBinding } from './client.mjs'
 
 const dir = () => join(homedir(), '.config', 'keel')
 const profile = () =>
@@ -94,12 +94,13 @@ export async function remember(a) {
   // Resolve defaults, path lists and relative paths on the worker, once.
   // The child process must never interpret them against its own cwd or env.
   const config = paths(a.config).join(delimiter)
-  let stamp
-  try {
-    if (context) stamp = await configStamp(config)
-  } catch {
-    await persist(filename(), '{}')
-    throw Error('Cannot read the selected kubeconfig. Agent access paused.')
+  const stamp = a.binding
+  if (context) {
+    if (!stamp)
+      throw Error(
+        'Open Kubeconfig and load contexts before sharing a selection.',
+      )
+    await withBinding(stamp, () => verifyBinding(config))
   }
   const state = {
     config,
