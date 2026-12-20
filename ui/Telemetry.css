@@ -1,0 +1,576 @@
+/* These surfaces are constrained by their Orca panel and by native dialogs. */
+.kt-panel,
+.kt-page,
+.kt-view,
+.kt-inside {
+  min-height: 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 0;
+  gap: 10px;
+}
+.kt-panel {
+  height: 100%;
+  container: kt / inline-size;
+}
+.kt-view[hidden] {
+  display: none;
+}
+.kt-view:not([hidden]) {
+  animation: dim 0.18s var(--ease);
+}
+.kt-scroll,
+.kt-inside {
+  overflow: auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+  flex: 1;
+  min-height: 0;
+}
+.kt-scroll {
+  padding-right: 5px;
+  overflow-wrap: anywhere;
+}
+.kt {
+  font-size: 13px;
+  line-height: 1.45;
+  font-variant-numeric: tabular-nums;
+}
+.kt :is(button, select, input, textarea) {
+  min-width: 0;
+  max-width: 100%;
+  font: inherit;
+}
+.kt button,
+.kt select,
+.kt input {
+  min-height: 34px;
+  padding: 6px 10px;
+}
+.kt button {
+  font-weight: 500;
+  gap: 6px;
+}
+.kt button svg,
+.kt-tools > *:not(.kt-endpoint, .kt-search) {
+  flex-shrink: 0;
+}
+.kt .kt-action {
+  color: var(--blue);
+  white-space: nowrap;
+}
+.kt-layer {
+  padding: 0;
+  width: min(660px, 94vw);
+  container: kt / inline-size;
+}
+.kt-layer[open] {
+  display: flex;
+  flex-direction: column;
+  max-height: min(84dvh, 730px);
+}
+.kt-layer .kt-head {
+  padding: 10px 14px 10px 18px;
+  border-bottom: 1px solid var(--line);
+}
+.kt-head h3 {
+  margin: 0;
+  font-size: 15px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.kt-layer .kt-inside {
+  padding: 15px 18px 19px;
+  overflow-wrap: anywhere;
+  flex: 1 1 auto;
+}
+.kt-inside:has(> .kt-page) {
+  height: min(65dvh, 610px);
+}
+.kt p {
+  margin: 3px 0 8px;
+  white-space: pre-wrap;
+}
+.kt pre,
+.kt code,
+.kt-command textarea,
+.kt-edit textarea,
+.kt time {
+  font:
+    12px/1.6 ui-monospace,
+    'SFMono-Regular',
+    Consolas,
+    monospace;
+}
+.kt pre,
+.kt code {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-width: 100%;
+  margin: 0;
+}
+.kt pre {
+  padding: 12px;
+  border-radius: 9px;
+  background: var(--bg);
+  color: var(--fg);
+  flex-shrink: 0;
+}
+.kt-edit,
+.kt-edit label {
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+}
+.kt-edit label {
+  gap: 6px;
+}
+.kt-edit textarea {
+  min-height: 95px;
+}
+.kt-strip,
+.kt-tools,
+.kt-tabs,
+.kt-command,
+.kt-search {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.kt-strip {
+  justify-content: space-between;
+}
+.kt .kt-tools {
+  flex-wrap: wrap;
+  gap: 7px;
+}
+.kt-tools > b {
+  margin-right: auto;
+}
+.kt .kt-search {
+  padding-left: 9px;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  flex: 1 1 135px;
+  color: var(--mut);
+}
+.kt .kt-search input {
+  flex: 1;
+  padding: 4px 6px 4px 0;
+  min-height: 32px;
+  color: var(--fg);
+  background: none;
+  border: 0;
+  outline: 0;
+}
+.kt-search:focus-within {
+  outline: 2px solid var(--blue);
+  outline-offset: -2px;
+}
+.kt-endpoint {
+  flex: 1 1 130px;
+}
+.kt .kt-tabs {
+  gap: 2px;
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  background: var(--bg);
+  padding: 4px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+}
+.kt .kt-tabs button {
+  color: var(--mut);
+  border: 0;
+  background: none;
+  white-space: nowrap;
+  padding-inline: 4px;
+}
+.kt .kt-tabs button[aria-pressed='true'],
+.kt .kt-tools button[aria-pressed='true'] {
+  color: var(--blue);
+  background: var(--sel);
+}
+.kt .kt-command {
+  align-items: stretch;
+  gap: 6px;
+}
+.kt .kt-command textarea {
+  resize: none;
+  flex: 1;
+  min-height: 56px;
+  height: 56px;
+  padding: 6px 9px;
+  line-height: 1.65;
+}
+.kt-command .primary {
+  align-self: stretch;
+  flex-shrink: 0;
+}
+.kt-cut,
+.kt-cut > strong,
+.kt-cut > small {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  display: block;
+  min-width: 0;
+}
+.kt-cut {
+  flex: 1;
+}
+.kt-scroll > .kt-cut {
+  margin-bottom: 8px;
+}
+.kt-status {
+  min-height: 40px;
+  border-top: 1px solid var(--line);
+  padding-top: 7px;
+  color: var(--mut);
+  font-size: 12px;
+}
+.kt-status button {
+  min-height: 30px;
+  padding: 4px 8px;
+  flex-shrink: 0;
+}
+.kt-empty,
+.kt-no-data {
+  color: var(--mut);
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  align-items: center;
+  gap: 10px;
+  padding: 15px;
+  text-align: center;
+}
+.kt-empty {
+  min-height: min(100%, 240px);
+}
+.kt-empty p {
+  max-width: 56ch;
+  overflow-wrap: anywhere;
+}
+.kt-spin {
+  animation: kt-spin 1s linear infinite;
+}
+@keyframes kt-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+.kt h4 {
+  color: var(--fg);
+  font-size: 13px;
+  margin: 0;
+  font-weight: 600;
+}
+.kt-sources {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 345px), 1fr));
+  gap: 14px;
+}
+.kt-sources section {
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  overflow: hidden;
+  align-self: start;
+}
+.kt-sources h4 {
+  padding: 11px 12px;
+  background: var(--bg);
+  border-bottom: 1px solid var(--line);
+}
+.kt button.kt-row {
+  width: 100%;
+  justify-content: start;
+  text-align: left;
+  background: transparent;
+  padding: 11px 8px;
+  border: 0;
+  border-bottom: 1px solid var(--line);
+  border-radius: 0;
+  gap: 9px;
+  min-height: 48px;
+  flex-shrink: 0;
+  font-weight: 400;
+}
+.kt .kt-row:last-child {
+  border-bottom-color: transparent;
+}
+.kt button.kt-row:active:not(:disabled) {
+  transform: scale(0.99);
+}
+.kt .kt-row strong {
+  font-weight: 550;
+}
+.kt .kt-row small {
+  font-size: 12px;
+}
+.kt-row > svg:last-child {
+  color: var(--mut);
+}
+.kt button.kt-source {
+  padding-inline: 12px;
+  min-height: 65px;
+}
+.kt-source > span:nth-last-child(2) {
+  font-size: 12px;
+  text-transform: capitalize;
+}
+.kt time {
+  color: var(--mut);
+  font-size: 11px;
+}
+.kt button.kt-log {
+  padding-block: 7px;
+  min-height: 34px;
+  font:
+    12px/1.5 ui-monospace,
+    monospace;
+}
+.kt .kt-span {
+  font-size: 12px;
+}
+.kt-water {
+  width: 36%;
+  height: 13px;
+  border-left: 1px solid var(--line);
+  border-right: 1px solid var(--line);
+  background: var(--bg);
+  position: relative;
+}
+.kt-water i {
+  position: absolute;
+  min-width: 2px;
+  top: 3px;
+  height: 7px;
+  border-radius: 2px;
+}
+.kt .kt-caption {
+  margin: 4px 0 9px;
+}
+.kt-event {
+  position: relative;
+}
+.kt-event::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: calc(8px + 8ch + 9px + 13px);
+  width: 1px;
+  background: var(--line);
+  font:
+    11px ui-monospace,
+    monospace;
+}
+.kt-event time {
+  width: 8ch;
+  flex-shrink: 0;
+}
+.kt-bead {
+  display: grid;
+  place-items: center;
+  border: 1px solid color-mix(in srgb, currentColor 30%, var(--line));
+  background: var(--bg);
+  width: 26px;
+  height: 26px;
+  border-radius: 50%;
+  position: relative;
+  flex-shrink: 0;
+}
+.kt .kt-kind {
+  text-transform: capitalize;
+}
+.kt-charts {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 235px), 1fr));
+  gap: 10px;
+  margin-bottom: 15px;
+}
+.kt-chart {
+  border: 1px solid var(--line);
+  padding: 10px 12px;
+  border-radius: 11px;
+  background: var(--bg);
+  min-width: 0;
+}
+.kt .kt-chart-title {
+  width: 100%;
+  background: none;
+  border: none;
+  min-height: 28px;
+  font-size: 12px;
+  color: var(--mut);
+  padding: 2px 0 5px;
+  text-align: left;
+}
+.kt .kt-chart-title:hover {
+  color: var(--fg);
+}
+.kt-chart b {
+  font-size: 18px;
+  color: var(--ink);
+  font-weight: 550;
+}
+.kt .kt-chart small {
+  font-size: 11px;
+  white-space: nowrap;
+}
+.kt-no-data {
+  height: 86px;
+}
+.kt-plot {
+  height: 66px;
+  position: relative;
+  margin: 5px 0;
+}
+.kt-plot svg,
+.kt .kt-plot input {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  padding: 0;
+  margin: 0;
+}
+.kt .kt-plot input {
+  opacity: 0;
+  cursor: crosshair;
+}
+.kt-plot:has(:focus-visible) {
+  outline: 2px solid var(--blue);
+  border-radius: 6px;
+}
+@container kt (max-width:560px) {
+  .kt-tabs button {
+    flex-direction: column;
+    font-size: 12px;
+    gap: 3px;
+  }
+  .kt .kt-tools > select,
+  .kt .kt-tools > button {
+    font-size: 12px;
+    padding-inline: 7px;
+  }
+  .kt .kt-kind {
+    display: none;
+  }
+  .kt-edit,
+  .kt-edit label {
+    font-size: 12px;
+  }
+  .kt .kt-sources {
+    gap: 10px;
+  }
+  .kt .kt-source {
+    padding: 8px;
+    gap: 7px;
+  }
+  .kt .kt-charts {
+    grid-template-columns: 1fr;
+  }
+  .kt .kt-chart {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1.2fr);
+    column-gap: 10px;
+    padding: 7px 10px;
+    align-items: center;
+  }
+  .kt .kt-chart > .kt-strip:not(small) {
+    align-items: flex-start;
+    flex-direction: column;
+    gap: 0;
+  }
+  .kt .kt-chart b {
+    font-size: 15px;
+  }
+  .kt-plot,
+  .kt-no-data {
+    grid-column: 2;
+    grid-row: 1 / 3;
+    height: 56px;
+  }
+  .kt-chart > small {
+    display: none;
+  }
+  .kt .kt-chart-title {
+    font-size: 11px;
+  }
+  .kt .kt-command {
+    gap: 5px;
+  }
+}
+@container kt (max-width:365px) {
+  .kt .kt-tabs button {
+    font-size: 11px;
+    gap: 3px;
+  }
+  .kt .kt-status {
+    gap: 4px;
+    font-size: 11px;
+  }
+  .kt .kt-status button {
+    padding-inline: 5px;
+  }
+  .kt button.kt-event {
+    flex-wrap: wrap;
+    gap: 3px 8px;
+  }
+  .kt .kt-event .kt-cut {
+    flex-basis: calc(100% - 64px);
+  }
+  .kt-event time {
+    width: 100%;
+    padding-left: 34px;
+  }
+  .kt-event::before {
+    left: 21px;
+  }
+  .kt button.kt-source > svg:first-child,
+  .kt .kt-command svg {
+    display: none;
+  }
+  .kt .kt-inside {
+    padding-inline: 11px;
+  }
+  .kt .kt-tools {
+    gap: 5px;
+  }
+  .kt .kt-tools > select {
+    flex: 1 1 82px;
+    min-width: 67px;
+  }
+  .kt .kt-tools > select.kt-endpoint {
+    flex-basis: 122px;
+  }
+  .kt .kt-layer .kt-head {
+    padding: 8px;
+  }
+}
+@media (max-height: 490px) {
+  .kt-panel .kt-page {
+    overflow: auto;
+  }
+  .kt-panel .kt-scroll {
+    flex: 1 0 170px;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .kt,
+  .kt * {
+    animation: none !important;
+    transition: none !important;
+  }
+}
+.kt .kt-event time small {
+  display: block;
+  font-size: 11px;
+  white-space: nowrap;
+}

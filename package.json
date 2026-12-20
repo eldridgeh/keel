@@ -1,19 +1,20 @@
 {
   "name": "keel-kubernetes",
   "private": true,
-  "version": "1.0.0",
+  "version": "1.1.0",
   "license": "Apache-2.0",
   "type": "module",
   "scripts": {
     "build": "node build.mjs",
     "test": "node --test test/*.test.mjs",
-    "test:ui": "node test/browser.mjs"
+    "test:ui": "node test/browser.mjs && node test/views.mjs"
   },
   "dependencies": {
     "@kubernetes/client-node": "2.0.3",
     "@modelcontextprotocol/sdk": "1.32.3",
     "@xterm/addon-fit": "0.11.0",
     "@xterm/xterm": "6.0.0",
+    "ajv": "8.20.0",
     "diff": "8.0.4",
     "esbuild": "0.27.7",
     "lucide-react": "0.577.0",

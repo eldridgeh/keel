@@ -1,0 +1,318 @@
+.ko-root {
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr);
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  gap: 14px;
+  overflow-wrap: anywhere;
+  position: relative;
+  container: ko / inline-size;
+}
+.ko-bar,
+.ko-line,
+.ko-run,
+.ko-open,
+.ko-dialog .ko-check {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+}
+.ko-bar {
+  flex-wrap: wrap;
+}
+.ko-root > .ko-bar {
+  flex-wrap: nowrap;
+}
+.ko-root > .ko-bar .grow > *,
+.ko-context {
+  display: block;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  overflow: hidden;
+}
+.ko-root > .ko-bar .grow > strong {
+  font-size: 15px;
+}
+.ko-bar button,
+.ko-run button:not(.ko-open) {
+  padding: 8px 10px;
+}
+.ko-content {
+  overflow: auto;
+  overscroll-behavior: contain;
+  overflow-anchor: none;
+  scrollbar-gutter: stable;
+  padding-right: 5px;
+  min-height: 0;
+  min-width: 0;
+}
+.ko-content[aria-busy='true'] .ko-part {
+  opacity: 0.62;
+  pointer-events: none;
+}
+.ko-part {
+  animation: enter 0.19s var(--ease);
+  transition: opacity 0.15s;
+}
+.ko-part + .ko-part {
+  margin-top: 18px;
+  padding-top: 18px;
+  border-top: 1px solid var(--line);
+}
+.ko-part > .ko-bar,
+.ko-part > small,
+.ko-part > p {
+  margin-bottom: 11px;
+}
+.ko-part h3 {
+  font-size: 13px;
+  margin: 23px 0 10px;
+}
+.ko-empty {
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+  padding: 25px 10px;
+  color: var(--mut);
+}
+.ko-stats {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(126px, 100%), 1fr));
+  gap: 8px;
+  margin: 10px 0 16px;
+}
+.ko-stats div,
+.ko-metric {
+  padding: 12px 14px;
+  background: var(--bg);
+  border-radius: 10px;
+  min-width: 0;
+}
+.ko-stats dt {
+  font-size: 12px;
+  color: var(--mut);
+}
+.ko-stats dd {
+  font-size: 14px;
+  font-weight: 580;
+  margin: 3px 0 0;
+}
+.ko-metric {
+  margin: 7px 0;
+}
+.ko-track {
+  margin-top: 12px;
+  height: 5px;
+  background: var(--line);
+  border-radius: 6px;
+  overflow: hidden;
+}
+.ko-track i {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  transition: width 0.25s var(--ease);
+}
+.ko-condition {
+  padding: 9px 0;
+  border-bottom: 1px solid var(--line);
+}
+.ko-condition strong,
+.ko-line strong {
+  font-size: 12px;
+}
+.ko-line {
+  align-items: flex-start;
+  position: relative;
+  padding: 5px 0 13px;
+  gap: 14px;
+}
+.ko-line .dot {
+  margin: 6px 0 0 4px;
+}
+.ko-line:not(:last-child)::before {
+  content: '';
+  position: absolute;
+  left: 7px;
+  top: 22px;
+  bottom: -7px;
+  width: 1px;
+  background: var(--line);
+}
+.ko-line p {
+  margin: 3px 0;
+}
+.ko-bar .ko-link {
+  font-size: 12px;
+  text-align: left;
+  color: var(--blue);
+  padding: 5px 0;
+  border: 0;
+}
+.ko-run {
+  justify-content: space-between;
+  border-bottom: 1px solid var(--line);
+}
+.ko-part .ko-open {
+  flex: 1;
+  width: 100%;
+  text-align: left;
+  padding: 12px 8px;
+  background: transparent;
+  border: none;
+  font-weight: 400;
+  justify-content: flex-start;
+}
+.ko-open small {
+  margin-top: 3px;
+}
+.ko-open > svg:last-child {
+  color: var(--mut);
+}
+.ko-desc,
+.ko-preview {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+}
+.ko-preview {
+  margin-top: 4px;
+  color: var(--green);
+}
+.ko-filter {
+  display: flex;
+  align-items: center;
+  flex: 1;
+  min-width: 0;
+  gap: 7px;
+  position: relative;
+}
+.ko-filter svg {
+  position: absolute;
+  left: 10px;
+  color: var(--mut);
+}
+.ko-filter input {
+  width: 100%;
+  padding-left: 32px;
+}
+.ko-dialog {
+  width: min(550px, 94vw);
+  padding: 0;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
+.ko-dialog form {
+  display: flex;
+  flex-direction: column;
+  max-height: 88dvh;
+  gap: 11px;
+  padding: 18px;
+}
+.ko-dialog fieldset {
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  border: 0;
+  min-width: 0;
+  min-height: 0;
+  margin: 0;
+  padding: 4px 0;
+  overflow: auto;
+}
+.ko-dialog fieldset > * {
+  flex-shrink: 0;
+}
+.ko-dialog fieldset label:not(.ko-check) {
+  display: grid;
+  gap: 6px;
+}
+.ko-dialog fieldset input,
+.ko-dialog fieldset textarea,
+.ko-dialog fieldset select {
+  background: var(--bg);
+}
+.ko-dialog fieldset textarea {
+  resize: none;
+  width: 100%;
+  height: clamp(115px, 27dvh, 295px);
+  max-height: none;
+}
+.ko-dialog pre {
+  overflow: auto;
+  margin: 0;
+  background: var(--bg);
+  padding: 12px;
+  border-radius: 10px;
+  white-space: pre-wrap;
+}
+.ko-tip {
+  display: block;
+  min-height: 18px;
+}
+.ko-alert {
+  position: absolute;
+  bottom: 64px;
+  left: 8px;
+  right: 8px;
+  z-index: 3;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  max-height: 39%;
+  overflow: auto;
+  padding: 10px 12px;
+  color: var(--red);
+  background: var(--tint);
+  border: 1px solid currentColor;
+  border-radius: 10px;
+  box-shadow: 0 4px 22px #0003;
+  animation: dim 0.15s;
+}
+.ko-spin {
+  animation: ko-spin 0.8s linear infinite;
+}
+@keyframes ko-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+@container ko (max-width:340px) {
+  .ko-stats {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .ko-bar,
+  .ko-run {
+    gap: 5px;
+  }
+  .ko-bar button,
+  .ko-run button:not(.ko-open) {
+    padding: 8px;
+  }
+  .ko-stats div {
+    padding: 10px;
+  }
+  .ko-stats dd {
+    font-size: 13px;
+  }
+  .ko-content {
+    padding-right: 2px;
+  }
+}
+@media (max-width: 430px) {
+  .ko-dialog form {
+    padding: 12px;
+  }
+  .ko-dialog .ko-bar {
+    gap: 5px;
+  }
+  .ko-dialog .ko-bar button {
+    padding: 7px;
+  }
+}

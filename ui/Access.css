@@ -1,0 +1,124 @@
+.ka-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 13px;
+  min-height: 0;
+  height: 100%;
+  overflow-wrap: anywhere;
+  container: ka / inline-size;
+}
+.ka-tabs,
+.ka-controls,
+.ka-flow {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.ka-tabs button {
+  padding: 8px 11px;
+  white-space: nowrap;
+}
+.ka-controls > * {
+  flex: 1 1 0;
+  min-width: 0;
+}
+.ka-controls .find {
+  flex: 2 1 0;
+  margin: 0;
+}
+.ka-meta {
+  min-height: 32px;
+}
+.ka-scroll,
+.ka-links,
+.ka-path {
+  min-height: 0;
+  min-width: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+.ka-scroll {
+  flex: 1;
+}
+.ka-form,
+.ka-rules > div,
+.ka-map {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+}
+.ka-form {
+  margin: 0 0 15px;
+  padding: 0;
+  align-items: end;
+  border: none;
+  min-width: 0;
+}
+.ka-rules > div {
+  padding: 13px 12px;
+  border-bottom: 1px solid var(--line);
+  align-items: center;
+}
+.ka-rules > div:hover {
+  background: var(--hi);
+}
+.ka-rules,
+.ka-verdict > div {
+  background: var(--bg);
+  border-radius: 10px;
+}
+.ka-verdict > div {
+  margin-top: 15px;
+  padding: 15px;
+}
+.ka-map {
+  grid-template-columns: minmax(180px, 29%) minmax(0, 1fr);
+  height: 100%;
+}
+.ka-flow button,
+.ka-links button {
+  flex: 1;
+  justify-content: space-between;
+  text-align: left;
+}
+.ka-links button {
+  width: 100%;
+  border: 0;
+  justify-content: start;
+}
+.ka-flow button span,
+.ka-links button span {
+  min-width: 0;
+}
+@container ka (max-width:580px) {
+  .ka-tabs {
+    gap: 3px;
+  }
+  .ka-tabs button {
+    flex: 1;
+    font-size: 12px;
+    padding: 8px 3px;
+  }
+  .ka-form,
+  .ka-map,
+  .ka-flow {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 10px;
+  }
+  .ka-map {
+    grid-template-rows: 25% minmax(0, 1fr);
+  }
+  .ka-flow {
+    display: grid;
+  }
+  .ka-flow > svg {
+    display: none;
+  }
+  .ka-path {
+    border-top: 1px solid var(--line);
+    padding-top: 12px;
+  }
+  .ka-controls .find {
+    flex: 1 1 0;
+  }
+}

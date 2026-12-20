@@ -3,12 +3,12 @@
   "execution": "trusted-worker",
   "id": "keel",
   "name": "Keel for Kubernetes",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "author": {
     "name": "eldridgeh",
     "url": "https://github.com/eldridgeh"
   },
-  "description": "Follow a rollout from Service to Pod, inspect failures, operate Kubernetes and Helm, and bring the same evidence to an Orca agent.",
+  "description": "Trace Kubernetes incidents across workloads, metrics, logs and events. Manage nodes, storage and Helm alongside your Orca agents.",
   "license": "Apache-2.0",
   "repository": "https://github.com/eldridgeh/keel",
   "engines": {
@@ -63,9 +63,19 @@
   },
   "screenshots": [
     {
+      "path": "assets/timeline.png",
+      "alt": "Workload CPU, memory, throttling and the events around a restart.",
+      "caption": "Correlate a rollout with resource pressure and logs."
+    },
+    {
       "path": "assets/service.png",
       "alt": "Service ports and the readiness of individual endpoints in a dialog.",
       "caption": "Follow traffic to the pod that is serving it."
+    },
+    {
+      "path": "assets/monitoring.png",
+      "alt": "Monitoring setup showing detected services and missing components.",
+      "caption": "Review existing monitoring and add only what you need."
     },
     {
       "path": "assets/logs.png",

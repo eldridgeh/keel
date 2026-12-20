@@ -33,10 +33,22 @@ export async function remember({
   kind = '',
   name = '',
   uid = '',
+  view = '',
+  viewNamespace = '',
 }) {
   await persist(
     'selection.json',
-    JSON.stringify({ config, context, namespace, ns, kind, name, uid }),
+    JSON.stringify({
+      config,
+      context,
+      namespace,
+      ns,
+      kind,
+      name,
+      uid,
+      view,
+      viewNamespace,
+    }),
   )
 }
 

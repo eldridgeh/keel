@@ -766,3 +766,81 @@ label.stack,
   background: var(--sel);
   color: var(--blue);
 }
+
+/* Cluster views share one stable frame. Dialogs opened above them leave the
+   previous selection and scroll position mounted. */
+.sheet.featureSheet[open] {
+  width: min(94vw, 1000px);
+  height: min(92dvh, 820px);
+  display: grid;
+  grid-template-rows: 68px minmax(0, 1fr);
+  overflow: hidden;
+}
+.featureSheet .sheetHead {
+  padding-block: 8px;
+}
+.featureSheet .sheetHead small,
+.featureSheet .sheetHead h2 {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.featureSheet > .sheetBody {
+  min-height: 0;
+  max-height: none;
+  min-width: 0;
+  padding: 16px;
+  overflow: auto;
+}
+.sheet[open] ~ .sheet[open]::backdrop {
+  background: #03071472;
+  backdrop-filter: blur(2px);
+}
+.sheetBody .toolMenu {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 7px;
+}
+.toolMenu .item {
+  background: var(--bg);
+  padding: 13px;
+  text-align: left;
+}
+.toolMenu .item:hover {
+  background: var(--hi);
+}
+.bar .clusterShortcut {
+  padding: 7px 9px;
+}
+nav .quickView {
+  color: var(--blue);
+}
+@media (max-width: 1200px) {
+  .bar .clusterShortcut span {
+    display: none;
+  }
+}
+@media (max-width: 685px) {
+  .bar .clusterShortcut {
+    display: none;
+  }
+}
+@media (max-width: 525px) {
+  .sheet.featureSheet[open] {
+    height: 96dvh;
+    width: 98vw;
+    max-width: 98vw;
+    max-height: 96dvh;
+    grid-template-rows: 59px minmax(0, 1fr);
+  }
+  .featureSheet > .sheetBody {
+    padding: 10px;
+  }
+  .sheetBody .toolMenu {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 4px;
+  }
+  .featureSheet .sheetHead h2 {
+    font-size: 15px;
+  }
+}

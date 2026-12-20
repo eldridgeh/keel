@@ -1,0 +1,1578 @@
+import React, {
+  useState,
+  useMemo,
+  useLayoutEffect,
+  useEffect,
+  useRef,
+} from 'react'
+import {
+  Activity,
+  ArrowUpRight,
+  Bell,
+  Box,
+  ChartNoAxesCombined,
+  CheckCircle2,
+  ChevronRight,
+  CircleAlert,
+  CircleDashed,
+  Clock3,
+  Database,
+  GitCompare,
+  LoaderCircle,
+  PauseCircle,
+  Play,
+  Plus,
+  RefreshCw,
+  RotateCcw,
+  Search,
+  Settings2,
+  Sparkles,
+  SquareTerminal,
+  TriangleAlert,
+  Waypoints,
+  X,
+} from 'lucide-react'
+import './Telemetry.css'
+
+const when = (t) =>
+  t && Number.isFinite(+new Date(t))
+    ? new Date(t).toLocaleString()
+    : 'Time unavailable'
+const clock = (t) =>
+  t && Number.isFinite(+new Date(t))
+    ? new Date(t).toLocaleTimeString([], { hour12: false })
+    : '—'
+const fmt = (n) =>
+  Number.isFinite(n)
+    ? n.toLocaleString(undefined, { maximumSignificantDigits: 4 })
+    : '—'
+const json = (x) => JSON.stringify(x, null, 2)
+const lineText = (value) =>
+  typeof value === 'string' ? value : JSON.stringify(value)
+const message = (e) => String(e?.message || e)
+const colors = ['blue', 'purple', 'gold', 'green']
+const sourceTabs = {
+  prometheus: 'Metrics',
+  victoriaMetrics: 'Metrics',
+  victoriaLogs: 'Logs',
+  victoriaTraces: 'Traces',
+  alertmanager: 'Alerts',
+}
+const sourceNames = {
+  victoriaMetrics: 'VictoriaMetrics',
+  prometheus: 'Prometheus',
+  victoriaLogs: 'VictoriaLogs',
+  victoriaTraces: 'VictoriaTraces',
+  alertmanager: 'Alertmanager',
+}
+const initial = { pending: true }
+const periods = [
+  [15, '15 min'],
+  [60, '1 hour'],
+  [360, '6 hours'],
+  [1440, '24 hours'],
+  [10080, '7 days'],
+]
+
+// Preserve the last good snapshot only for the exact same request. Never
+// label a previous endpoint or time range as the current selection.
+function useReport(call, args) {
+  const signature = JSON.stringify(args)
+  const [state, set] = useState(initial)
+  const [version, bump] = useState(0)
+  const invoke = useRef(call)
+  invoke.current = call
+  useEffect(() => {
+    if (!args) return
+    let active = true
+    const same = (s) => (s.key === signature ? s : initial)
+    set((s) => ({ ...same(s), key: signature, pending: true, error: null }))
+    invoke
+      .current(args)
+      .then((data) => {
+        if (active)
+          set({ key: signature, data, time: Date.now(), pending: false })
+      })
+      .catch((e) => {
+        if (active)
+          set((s) => ({
+            ...same(s),
+            key: signature,
+            pending: false,
+            error: message(e),
+          }))
+      })
+    return () => {
+      active = false
+    }
+  }, [signature, version])
+  return {
+    ...(state.key === signature ? state : initial),
+    reload: () => bump((n) => n + 1),
+  }
+}
+
+function Layer({ title, close, children, busy = false }) {
+  const host = useRef(null)
+  useLayoutEffect(() => {
+    const node = host.current
+    node.showModal()
+    return () => node.close()
+  }, [])
+  return (
+    <dialog
+      className="kt kt-layer"
+      ref={host}
+      aria-label={title}
+      onCancel={(e) => {
+        e.preventDefault()
+        e.stopPropagation()
+        if (!busy) close()
+      }}
+    >
+      <div className="kt-strip kt-head">
+        <h3>{title}</h3>
+        <button
+          className="bare"
+          aria-label="Close details"
+          onClick={close}
+          disabled={busy}
+        >
+          <X size={17} />
+        </button>
+      </div>
+      <div className="kt-inside">{children}</div>
+    </dialog>
+  )
+}
+
+function Status({ report, children }) {
+  const [show, set] = useState(false)
+  const { data, time, error, pending, reload } = report
+  const warnings = [error, ...(data?.warnings || [])].filter(Boolean)
+  return (
+    <div className="kt-strip kt-status">
+      {warnings.length > 0 ? (
+        <button className={error ? 'red' : 'gold'} onClick={() => set(true)}>
+          <TriangleAlert size={14} />
+          {error ? (time ? 'Stale' : 'Unavailable') : 'Partial'} ·{' '}
+          {warnings.length}
+        </button>
+      ) : null}
+      <span className="kt-cut" role="status" title={when(time)}>
+        {pending
+          ? time
+            ? 'Refreshing…'
+            : 'Loading…'
+          : time
+            ? 'As of ' + clock(time)
+            : 'No snapshot'}
+      </span>
+      {children}
+      <button
+        aria-label="Refresh data"
+        title="Refresh data"
+        className="bare"
+        disabled={pending}
+        onClick={reload}
+      >
+        <RefreshCw size={16} className={pending ? 'kt-spin' : ''} />
+      </button>
+      {show && (
+        <Layer title="Coverage and errors" close={() => set(false)}>
+          {warnings.map((w, i) => (
+            <p key={i}>{String(w)}</p>
+          ))}
+        </Layer>
+      )}
+    </div>
+  )
+}
+
+function Results({ report, children }) {
+  if (report.data) return children
+  return (
+    <div className="kt-empty" role="status">
+      {report.pending ? (
+        <>
+          <LoaderCircle className="kt-spin" />
+          Reading data…
+        </>
+      ) : (
+        <>
+          <TriangleAlert className="gold" />
+          <p>{report.error}</p>
+          <button onClick={report.reload}>Retry</button>
+        </>
+      )}
+    </div>
+  )
+}
+
+function Range({ minutes, set }) {
+  return (
+    <select
+      aria-label="Time range"
+      value={minutes}
+      onChange={(e) => set(+e.target.value)}
+    >
+      {periods.map(([n, label]) => (
+        <option key={n} value={n}>
+          {label}
+        </option>
+      ))}
+    </select>
+  )
+}
+
+function Endpoint({ source, value, set }) {
+  if (!(source?.endpoints?.length > 1)) return null
+  return (
+    <select
+      className="kt-endpoint"
+      aria-label="Service endpoint"
+      title={value || source.endpoint}
+      value={value || source.endpoint}
+      onChange={(e) => set(e.target.value)}
+    >
+      {source.endpoints.map((v) => (
+        <option key={v}>{v}</option>
+      ))}
+    </select>
+  )
+}
+
+function SearchBox({ value, set, placeholder = 'Filter results' }) {
+  return (
+    <label className="kt-search">
+      <Search size={14} />
+      <input
+        aria-label={placeholder}
+        placeholder={placeholder}
+        type="search"
+        value={value}
+        onChange={(e) => set(e.target.value)}
+      />
+    </label>
+  )
+}
+
+function Evidence({ ask, value }) {
+  return ask ? (
+    <button
+      className="kt-action"
+      onClick={() => ask(typeof value === 'string' ? value : json(value))}
+    >
+      <Sparkles size={14} />
+      Ask agent
+    </button>
+  ) : null
+}
+
+function Samples({ source, call, nodes, close }) {
+  const [filter, setFilter] = useState(''),
+    [query, setQuery] = useState('')
+  const [endpoint, set] = useState(source.endpoint),
+    [node, pick] = useState(''),
+    [cadvisor, toggle] = useState(false)
+  const server = source.id === 'metricsServer',
+    kubelet = source.id === 'kubelet'
+  const [pods, view] = useState(true)
+  const report = useReport(
+    call,
+    server
+      ? { op: pods ? 'metrics' : 'nodeMetrics' }
+      : {
+          op: 'telemetry.samples',
+          source: cadvisor ? 'cadvisor' : source.id,
+          query,
+          endpoint,
+          node,
+          limit: 250,
+        },
+  )
+  const lines = server
+    ? (report.data || [])
+        .flatMap((o) =>
+          (o.containers || [o]).map((c) =>
+            [
+              o.metadata.namespace,
+              o.metadata.name,
+              c.name,
+              null,
+              'CPU ' + (c.usage?.cpu || '—'),
+              'memory ' + (c.usage?.memory || '—'),
+            ]
+              .filter(Boolean)
+              .join(' · '),
+          ),
+        )
+        .filter((s) => s.toLowerCase().includes(query.toLowerCase()))
+    : report.data?.lines
+  return (
+    <Layer title={source.name} close={close}>
+      <div className="kt-page">
+        <form
+          className="kt-tools"
+          onSubmit={(e) => {
+            e.preventDefault()
+            if (query === filter) report.reload()
+            else setQuery(filter)
+          }}
+        >
+          {server && (
+            <select
+              aria-label="Metrics kind"
+              value={pods ? 'pods' : 'nodes'}
+              onChange={(e) => view(e.target.value === 'pods')}
+            >
+              <option value="pods">Pods</option>
+              <option value="nodes">Nodes</option>
+            </select>
+          )}
+          {kubelet ? (
+            <>
+              <select
+                aria-label="Kubelet metrics"
+                value={cadvisor ? 'c' : 'k'}
+                onChange={(e) => toggle(e.target.value === 'c')}
+              >
+                <option value="k">Kubelet</option>
+                <option value="c">cAdvisor</option>
+              </select>
+              <select
+                className="kt-endpoint"
+                aria-label="Node"
+                value={node}
+                onChange={(e) => pick(e.target.value)}
+              >
+                <option value="">Default node</option>
+                {nodes.map((n) => (
+                  <option key={n}>{n}</option>
+                ))}
+              </select>
+            </>
+          ) : (
+            <Endpoint source={source} value={endpoint} set={set} />
+          )}
+          <SearchBox
+            value={filter}
+            set={setFilter}
+            placeholder="Filter samples"
+          />
+          <button>Filter</button>
+        </form>
+        <div className="kt-scroll">
+          <Results report={report}>
+            <small>
+              {report.data?.endpoint} {lines?.length} samples
+            </small>
+            <pre>{lines?.join('\n') || 'No matching samples'}</pre>
+          </Results>
+        </div>
+        <Status report={report} />
+      </div>
+    </Layer>
+  )
+}
+
+function Sources({ report, call, open, go }) {
+  const [detail, inspect] = useState(null)
+  const list = report.data?.sources || []
+  const groups = [
+    [
+      'Live measurements',
+      ['metricsServer', 'nodeExporter', 'kubeStateMetrics', 'kubelet'],
+    ],
+    ['History and alerts', Object.keys(sourceTabs)],
+  ]
+  return (
+    <div className="kt-page">
+      <div className="kt-strip kt-tools">
+        <b className="kt-cut">
+          {report.data
+            ? list.filter((s) => s.status === 'ready').length +
+              ' of ' +
+              list.length +
+              ' ready'
+            : 'Discovering sources'}
+        </b>
+        <button className="kt-action" onClick={() => go('setup')}>
+          <Settings2 size={15} />
+          Set up monitoring
+        </button>
+      </div>
+      <div className="kt-scroll">
+        <Results report={report}>
+          <div className="kt-sources">
+            {groups.map(([title, ids]) => (
+              <section key={title}>
+                <h4>{title}</h4>
+                {ids
+                  .map((id) => list.find((s) => s.id === id))
+                  .filter(Boolean)
+                  .map((s) => {
+                    const active = s.status === 'ready'
+                    const Mark = active
+                      ? CheckCircle2
+                      : s.status === 'missing'
+                        ? CircleDashed
+                        : CircleAlert
+                    return (
+                      <button
+                        key={s.id}
+                        className="kt-row kt-source"
+                        onClick={() =>
+                          active && sourceTabs[s.id]
+                            ? open(sourceTabs[s.id], s.id)
+                            : inspect(s)
+                        }
+                      >
+                        <Mark
+                          size={17}
+                          className={
+                            active
+                              ? 'green'
+                              : s.status === 'missing'
+                                ? 'muted'
+                                : 'gold'
+                          }
+                        />
+                        <span className="kt-cut">
+                          <strong>
+                            {s.name}
+                            {s.id === 'kubelet' && !/cadvisor/i.test(s.name)
+                              ? ' / cAdvisor'
+                              : ''}
+                          </strong>
+                          <small title={s.detail || s.endpoint}>
+                            {s.endpoint || s.detail || 'No endpoint'}
+                          </small>
+                        </span>
+                        <span className={active ? 'green' : 'muted'}>
+                          {s.status}
+                        </span>
+                        <ChevronRight size={14} />
+                      </button>
+                    )
+                  })}
+              </section>
+            ))}
+          </div>
+        </Results>
+      </div>
+      <Status report={report} />
+      {detail &&
+        (detail.status === 'ready' ? (
+          <Samples
+            source={detail}
+            nodes={report.data.nodes || []}
+            call={call}
+            close={() => inspect(null)}
+          />
+        ) : (
+          <Layer title={detail.name} close={() => inspect(null)}>
+            <p>{detail.detail || detail.status}</p>
+            <code>{detail.endpoint}</code>
+            <div className="kt-tools">
+              <button onClick={() => go('setup')}>Set up monitoring</button>
+              {sourceTabs[detail.id] && (
+                <button
+                  onClick={() => {
+                    inspect(null)
+                    open(sourceTabs[detail.id], detail.id)
+                  }}
+                >
+                  Open {sourceTabs[detail.id]}
+                </button>
+              )}
+            </div>
+          </Layer>
+        ))}
+    </div>
+  )
+}
+
+function format(n, unit) {
+  if (!Number.isFinite(n)) return '—'
+  if (unit === 'bytes')
+    return n >= 1073741824
+      ? fmt(n / 1073741824) + ' GiB'
+      : fmt(n / 1048576) + ' MiB'
+  if (unit === 'cores' && Math.abs(n) < 1) return fmt(n * 1000) + ' mCPU'
+  return fmt(n) + (unit === '%' ? '%' : unit ? ' ' + unit : '')
+}
+
+// Samples retain their timestamp spacing. A null or a gap of more than
+// two regular sample intervals starts another segment.
+function Chart({ series, color, inspect }) {
+  const points = series.points || []
+  const [selected, scrub] = useState(null)
+  const graph = useMemo(() => {
+    const values = points.map((p) => p[1]).filter(Number.isFinite)
+    if (!values.length) return null
+    const low = Math.min(...values, 0),
+      high = Math.max(...values, 0)
+    const steps = points
+      .slice(1)
+      .map(([t], i) => t - points[i][0])
+      .sort((a, b) => a - b)
+    const gap = 2 * steps[Math.floor(steps.length / 2)]
+    const x = (t) =>
+      points.length === 1
+        ? 150
+        : (300 * (t - points[0][0])) / (points.at(-1)[0] - points[0][0] || 1)
+    const y = (v) => 61 - ((v - low) * 56) / (high - low || 1)
+    let d = ''
+    points.forEach(([t, v], i) => {
+      if (!Number.isFinite(v)) return
+      d +=
+        (i && Number.isFinite(points[i - 1][1]) && t - points[i - 1][0] <= gap
+          ? 'L'
+          : 'M') +
+        x(t) +
+        ',' +
+        y(v) +
+        'h0'
+    })
+    return { x, y, d, peak: Math.max(...values) }
+  }, [points])
+  const index =
+    selected == null ? points.length - 1 : Math.min(selected, points.length - 1)
+  const [time, value] = points[index] || []
+  const label =
+    series.name ||
+    Object.entries(series.labels || {})
+      .map(([k, v]) => k + '=' + v)
+      .join(', ') ||
+    'Result'
+  const unit = series.unit
+  return (
+    <section className="kt-chart" style={{ '--ink': 'var(--' + color + ')' }}>
+      <button
+        className="kt-chart-title"
+        onClick={() => inspect({ ...series, name: label })}
+        title={label}
+      >
+        <strong className="kt-cut">{label}</strong>
+        <ArrowUpRight size={14} />
+      </button>
+      <div className="kt-strip">
+        <b>{format(value, unit)}</b>
+        <small>{clock(time)}</small>
+      </div>
+      {graph ? (
+        <>
+          <div className="kt-plot">
+            <svg
+              aria-hidden="true"
+              viewBox="0 0 300 66"
+              preserveAspectRatio="none"
+            >
+              {[5, 33, 61].map((y) => (
+                <path
+                  key={y}
+                  d={'M0,' + y + 'H300'}
+                  stroke="var(--line)"
+                  strokeDasharray="3 3"
+                />
+              ))}
+              <path
+                d={graph.d}
+                fill="none"
+                stroke="var(--ink)"
+                strokeWidth="2"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                vectorEffect="non-scaling-stroke"
+              />
+              <path
+                d={'M' + graph.x(time) + ',0v66'}
+                stroke="var(--mut)"
+                vectorEffect="non-scaling-stroke"
+              />
+              {Number.isFinite(value) && (
+                <circle
+                  cx={graph.x(time)}
+                  cy={graph.y(value)}
+                  r="3"
+                  fill="var(--ink)"
+                />
+              )}
+            </svg>
+            <input
+              type="range"
+              aria-label={label + ' samples'}
+              aria-valuetext={when(time) + ' ' + format(value, unit)}
+              min={0}
+              max={points.length - 1}
+              value={index}
+              onChange={(e) => scrub(+e.target.value)}
+              onBlur={() => scrub(null)}
+            />
+          </div>
+          <small className="kt-strip">
+            <span>{clock(points[0][0])}</span>
+            <span>Peak {format(graph.peak, unit)}</span>
+          </small>
+        </>
+      ) : (
+        <div className="kt-no-data">No samples</div>
+      )}
+    </section>
+  )
+}
+
+function Charts({ series }) {
+  const [detail, inspect] = useState(null),
+    [page, pick] = useState(0)
+  const size = 12,
+    start =
+      Math.min(page, Math.max(0, Math.ceil(series.length / size) - 1)) * size
+  return (
+    <>
+      {series.length > size && (
+        <div className="kt-strip">
+          <button disabled={!start} onClick={() => pick(start / size - 1)}>
+            Previous
+          </button>
+          <small>
+            {start + 1}–{Math.min(start + size, series.length)} of{' '}
+            {series.length}
+          </small>
+          <button
+            disabled={start + size >= series.length}
+            onClick={() => pick(start / size + 1)}
+          >
+            Next
+          </button>
+        </div>
+      )}
+      <div className="kt-charts">
+        {series.slice(start, start + size).map((s, i) => (
+          <Chart
+            key={start + i}
+            series={s}
+            color={colors[i % 4]}
+            inspect={inspect}
+          />
+        ))}
+      </div>
+      {detail && (
+        <Layer title="Metric samples" close={() => inspect(null)}>
+          <b>{detail.name}</b>
+          <pre>
+            {detail.points
+              .map(([t, v]) => when(t) + '   ' + format(v, detail.unit))
+              .join('\n')}
+          </pre>
+        </Layer>
+      )}
+    </>
+  )
+}
+
+function Query({ call, scope, sources, logs = false, selected, ask }) {
+  const ns = scope.namespace
+  const first = logs
+    ? 'victoriaLogs'
+    : selected ||
+      (sources.find((s) => s.id === 'victoriaMetrics' && s.status === 'ready')
+        ? 'victoriaMetrics'
+        : 'prometheus')
+  const [choice, setSource] = useState('')
+  const source = choice || first
+  const [endpoint, setEndpoint] = useState(''),
+    [minutes, setMinutes] = useState(60)
+  const namespaceFilter = ns
+    ? [
+        'namespace',
+        'kubernetes.pod_namespace',
+        'k8s.namespace.name',
+        'kubernetes.namespace',
+      ]
+        .map((f) => f + ':=' + JSON.stringify(ns))
+        .join(' OR ')
+    : ''
+  const examples = logs
+    ? {
+        ...(namespaceFilter ? { Namespace: namespaceFilter } : {}),
+        'All logs': '*',
+        Errors: namespaceFilter
+          ? '(' + namespaceFilter + ') AND (error OR exception)'
+          : 'error OR exception',
+      }
+    : {
+        'Scrape health': 'up',
+        'CPU cores':
+          'sum by (namespace, pod) (rate(container_cpu_usage_seconds_total{container!="",container!="POD"' +
+          (ns ? ',namespace=' + JSON.stringify(ns) : '') +
+          '}[5m]))',
+        'Working set':
+          'sum by (namespace, pod) (container_memory_working_set_bytes{container!="",container!="POD"' +
+          (ns ? ',namespace=' + JSON.stringify(ns) : '') +
+          '})',
+        'Node memory': 'node_memory_MemAvailable_bytes',
+        'Pod restarts':
+          'sum by (namespace, pod) (increase(kube_pod_container_status_restarts_total' +
+          (ns ? '{namespace=' + JSON.stringify(ns) + '}' : '') +
+          '[15m]))',
+      }
+  const [query, run] = useState(Object.values(examples)[0]),
+    [draft, edit] = useState(query)
+  const [entry, show] = useState(null)
+  const report = useReport(call, {
+    op: logs ? 'telemetry.logs' : 'telemetry.range',
+    query,
+    minutes,
+    source,
+    endpoint,
+    limit: 200,
+  })
+  const rows = logs ? report.data?.entries : report.data?.series
+  const language = logs
+    ? 'LogsQL'
+    : source === 'prometheus'
+      ? 'PromQL'
+      : 'MetricsQL'
+  const submit = () => {
+    if (query === draft.trim()) report.reload()
+    else run(draft.trim())
+  }
+  return (
+    <div className="kt-page">
+      <div className="kt-tools">
+        {logs ? (
+          <b>VictoriaLogs</b>
+        ) : (
+          <select
+            aria-label="Metrics source"
+            value={source}
+            onChange={(e) => {
+              setSource(e.target.value)
+              setEndpoint('')
+            }}
+          >
+            {['victoriaMetrics', 'prometheus'].map((v) => (
+              <option key={v} value={v}>
+                {sourceNames[v]}
+              </option>
+            ))}
+          </select>
+        )}
+        <Endpoint
+          source={sources.find((s) => s.id === source)}
+          value={endpoint}
+          set={setEndpoint}
+        />
+        <select
+          aria-label="Query presets"
+          value=""
+          onChange={(e) => edit(e.target.value)}
+        >
+          <option value="" disabled>
+            Presets
+          </option>
+          {Object.entries(examples).map(([k, v]) => (
+            <option key={k} value={v}>
+              {k}
+            </option>
+          ))}
+        </select>
+        <Range minutes={minutes} set={setMinutes} />
+      </div>
+      <div className="kt-command">
+        <textarea
+          rows="2"
+          spellCheck={false}
+          aria-label={language + ' query'}
+          placeholder={language}
+          value={draft}
+          onChange={(e) => edit(e.target.value)}
+          onKeyDown={(e) => {
+            if (
+              (e.ctrlKey || e.metaKey) &&
+              e.key === 'Enter' &&
+              draft.trim() &&
+              !report.pending
+            ) {
+              e.preventDefault()
+              submit()
+            }
+          }}
+        />
+        <button
+          className="primary"
+          disabled={!draft.trim() || report.pending}
+          onClick={submit}
+        >
+          <Play size={14} />
+          Run
+        </button>
+      </div>
+      <div className="kt-scroll">
+        <Results report={report}>
+          <small className="kt-cut" title={query}>
+            {language} · {rows?.length || 0} {logs ? 'entries' : 'series'}
+            {draft.trim() !== query
+              ? ' · Showing previous query'
+              : ' · Scope follows query'}
+          </small>
+          {!rows?.length ? (
+            <div className="kt-empty">No matches for the last query.</div>
+          ) : logs ? (
+            rows.map((row, i) => (
+              <button
+                className="kt-row kt-log"
+                key={i}
+                onClick={() => show(row)}
+              >
+                <time title={when(row.time)}>{clock(row.time)}</time>
+                <span className="kt-cut">
+                  {lineText(row.message) || '(No message)'}
+                </span>
+                <ChevronRight size={14} />
+              </button>
+            ))
+          ) : (
+            <Charts series={rows} />
+          )}
+        </Results>
+      </div>
+      <Status report={report} />
+      {entry && (
+        <Layer title="Log entry" close={() => show(null)}>
+          <small>{when(entry.time)}</small>
+          <pre>{lineText(entry.message)}</pre>
+          <Evidence ask={ask} value={entry} />
+          <pre>{json(entry.fields)}</pre>
+        </Layer>
+      )}
+    </div>
+  )
+}
+
+function traceDetails(trace) {
+  const spans = [...(trace.spans || [])].sort(
+    (a, b) => a.startTime - b.startTime,
+  )
+  const first = spans[0]?.startTime || 0
+  const end = spans.reduce(
+    (n, s) => Math.max(s.startTime + s.duration, n),
+    first,
+  )
+  return {
+    spans,
+    first,
+    duration: end - first,
+    operation: spans[0]?.operationName || trace.traceID,
+  }
+}
+const ms = (us) => fmt(us / 1000) + ' ms'
+
+function Waterfall({ trace, close, ask }) {
+  const [detail, view] = useState(null)
+  const { spans, first, duration, operation } = traceDetails(trace)
+  const pct = (n) => (n / (duration || 1)) * 100 + '%'
+  return (
+    <Layer title="Trace waterfall" close={close}>
+      <div className="kt-strip">
+        <b className="kt-cut">{operation}</b>
+        <span>{ms(duration)}</span>
+      </div>
+      <div className="kt-tools">
+        <code>{trace.traceID}</code>
+        <Evidence
+          ask={ask}
+          value={{
+            traceID: trace.traceID,
+            operation,
+            duration: ms(duration),
+            spans: spans.length,
+          }}
+        />
+      </div>
+      <small>
+        {when(first / 1000)} · {spans.length} spans
+      </small>
+      {spans.map((s, i) => {
+        const service =
+          trace.processes?.[s.processID]?.serviceName || s.processID
+        const failed = s.tags?.some(
+          (t) =>
+            (t.key === 'error' && String(t.value) === 'true') ||
+            (t.key === 'otel.status_code' && t.value === 'ERROR'),
+        )
+        return (
+          <button
+            className="kt-row kt-span"
+            key={s.spanID || i}
+            onClick={() => view(s)}
+          >
+            <span className="kt-cut">
+              <strong>{s.operationName}</strong>
+              <small>{service}</small>
+            </span>
+            <span className="kt-water">
+              <i
+                style={{
+                  left: pct(s.startTime - first),
+                  width: pct(s.duration),
+                  background: failed ? 'var(--red)' : 'var(--blue)',
+                }}
+              />
+            </span>
+            <span className={failed ? 'red' : ''}>
+              {failed ? 'Error · ' : ''}
+              {ms(s.duration)}
+            </span>
+          </button>
+        )
+      })}
+      {detail && (
+        <Layer title="Span details" close={() => view(null)}>
+          <pre>{json(detail)}</pre>
+        </Layer>
+      )}
+    </Layer>
+  )
+}
+
+function Traces({ sources, call, ask }) {
+  const [endpoint, setEndpoint] = useState(''),
+    [minutes, setMinutes] = useState(60)
+  const [service, pick] = useState(''),
+    [traceId, setId] = useState(''),
+    [draft, edit] = useState('')
+  const [detail, view] = useState(null)
+  const list = useReport(call, { op: 'telemetry.traces', endpoint })
+  const report = useReport(
+    call,
+    service || traceId
+      ? {
+          op: 'telemetry.traces',
+          service,
+          traceId,
+          minutes,
+          endpoint,
+          limit: 30,
+        }
+      : null,
+  )
+  const reading = service || traceId ? report : list
+  const change = (id) => {
+    setEndpoint(id)
+    pick('')
+    setId('')
+    edit('')
+  }
+  return (
+    <div className="kt-page">
+      <div className="kt-tools">
+        <b>VictoriaTraces</b>
+        <Endpoint
+          source={sources.find((s) => s.id === 'victoriaTraces')}
+          value={endpoint}
+          set={change}
+        />
+        <select
+          className="kt-endpoint"
+          value={service}
+          aria-label="Service"
+          onChange={(e) => {
+            setId('')
+            edit('')
+            pick(e.target.value)
+          }}
+        >
+          <option value="">Select service</option>
+          {list.data?.services?.map((name) => (
+            <option key={name}>{name}</option>
+          ))}
+        </select>
+        <Range minutes={minutes} set={setMinutes} />
+      </div>
+      <form
+        className="kt-tools"
+        onSubmit={(e) => {
+          e.preventDefault()
+          if (traceId === draft.trim()) report.reload()
+          else {
+            pick('')
+            setId(draft.trim())
+          }
+        }}
+      >
+        <SearchBox value={draft} set={edit} placeholder="Trace ID" />
+        <button disabled={!draft.trim()}>Find trace</button>
+      </form>
+      <div className="kt-scroll">
+        <Results report={reading}>
+          {!traceId && !service ? (
+            <div className="kt-empty">
+              <Waypoints size={23} />
+              {list.data?.services?.length
+                ? 'Choose a service or enter a trace ID.'
+                : 'No services returned. Search by trace ID.'}
+            </div>
+          ) : !reading.data?.traces?.length ? (
+            <div className="kt-empty">No traces found</div>
+          ) : (
+            reading.data?.traces.map((trace) => {
+              const { first, operation, duration, spans } = traceDetails(trace)
+              return (
+                <button
+                  className="kt-row"
+                  key={trace.traceID}
+                  onClick={() => view(trace)}
+                >
+                  <Waypoints size={17} />
+                  <span className="kt-cut">
+                    <strong>{operation}</strong>
+                    <small>
+                      {when(first / 1000)} · {spans.length} spans ·{' '}
+                      {trace.traceID}
+                    </small>
+                  </span>
+                  <b>{ms(duration)}</b>
+                  <ChevronRight size={14} />
+                </button>
+              )
+            })
+          )}
+        </Results>
+      </div>
+      <Status report={reading} />
+      {detail && (
+        <Waterfall trace={detail} ask={ask} close={() => view(null)} />
+      )}
+    </div>
+  )
+}
+
+function Silence({
+  alert,
+  silence,
+  call,
+  namespace,
+  endpoint,
+  close,
+  notify,
+  refresh,
+}) {
+  const [labels, edit] = useState(json(alert?.labels || {})),
+    [minutes, duration] = useState(60)
+  const [comment, note] = useState(''),
+    [createdBy, author] = useState(''),
+    [busy, pending] = useState(false)
+  async function save(e) {
+    e.preventDefault()
+    if (busy) return
+    pending(true)
+    try {
+      if (!silence) {
+        let data
+        try {
+          data = JSON.parse(labels)
+        } catch {
+          throw Error('Enter exact label matches as a JSON object.')
+        }
+        if (
+          !data ||
+          typeof data !== 'object' ||
+          Array.isArray(data) ||
+          !Object.keys(data).length ||
+          Object.values(data).some((v) => typeof v !== 'string')
+        )
+          throw Error('Supply at least one label with a text value.')
+      }
+      await call(
+        silence
+          ? {
+              namespace,
+              op: 'telemetry.expire',
+              silenceId: silence.id,
+              endpoint,
+            }
+          : {
+              namespace,
+              op: 'telemetry.silence',
+              labels,
+              minutes: +minutes,
+              comment: comment.trim(),
+              createdBy: createdBy.trim(),
+              endpoint,
+            },
+      )
+      notify(silence ? 'Silence expired' : 'Silence created')
+      close()
+      refresh()
+    } catch (error) {
+      notify(message(error), true)
+    } finally {
+      pending(false)
+    }
+  }
+  return (
+    <Layer
+      busy={busy}
+      title={silence ? 'Expire silence' : 'New silence'}
+      close={close}
+    >
+      <form className="kt-edit" onSubmit={save}>
+        <small>{endpoint || 'Alertmanager'}</small>
+        {silence ? (
+          <>
+            <b>{silence.comment}</b>
+            <pre>{json(silence.matchers)}</pre>
+            <p>
+              End this silence now? Matching alerts may resume notifications.
+            </p>
+          </>
+        ) : (
+          <>
+            <label>
+              Exact label matches · JSON
+              <textarea
+                spellCheck={false}
+                required
+                rows="5"
+                value={labels}
+                onChange={(e) => edit(e.target.value)}
+              />
+            </label>
+            <label>
+              Duration in minutes
+              <input
+                type="number"
+                min="1"
+                max="1440"
+                required
+                value={minutes}
+                onChange={(e) => duration(e.target.value)}
+              />
+            </label>
+            <label>
+              Created by
+              <input
+                required
+                value={createdBy}
+                onChange={(e) => author(e.target.value)}
+              />
+            </label>
+            <label>
+              Comment
+              <input
+                required
+                value={comment}
+                onChange={(e) => note(e.target.value)}
+              />
+            </label>
+          </>
+        )}
+        <div className="kt-strip">
+          <button type="button" disabled={busy} onClick={close}>
+            Cancel
+          </button>
+          <button
+            className={silence ? 'destructive' : 'primary'}
+            disabled={
+              busy || (!silence && (!createdBy.trim() || !comment.trim()))
+            }
+          >
+            {silence ? 'Expire silence' : 'Create silence'}
+          </button>
+        </div>
+      </form>
+    </Layer>
+  )
+}
+
+function Alerts({ call, scope, notify, sources, ask }) {
+  const source = sources.find((s) => s.id === 'alertmanager')
+  const [endpoint, setEndpoint] = useState(''),
+    [global, all] = useState(false)
+  const [silences, switchTo] = useState(false),
+    [filter, find] = useState('')
+  const [detail, view] = useState(null),
+    [edit, form] = useState(null)
+  const namespace = global ? '' : scope.namespace
+  const selected = endpoint || source?.endpoint
+  const report = useReport(call, {
+    op: 'telemetry.alerts',
+    namespace,
+    endpoint: selected,
+  })
+  const rows = (report.data?.[silences ? 'silences' : 'alerts'] || []).filter(
+    (row) => json(row).toLowerCase().includes(filter.toLowerCase()),
+  )
+  const start = () =>
+    form({ alert: { labels: namespace ? { namespace } : {} } })
+  return (
+    <div className="kt-page">
+      <div className="kt-tools">
+        <Endpoint source={source} value={selected} set={setEndpoint} />
+        {scope.namespace && (
+          <select
+            aria-label="Alert scope"
+            value={namespace}
+            onChange={(e) => all(!e.target.value)}
+          >
+            <option value={scope.namespace}>{scope.namespace}</option>
+            <option value="">All namespaces</option>
+          </select>
+        )}
+        <SearchBox
+          placeholder="Filter alerts and silences"
+          value={filter}
+          set={find}
+        />
+        <button disabled={report.pending} onClick={start}>
+          <Plus size={14} />
+          New silence
+        </button>
+      </div>
+      <div className="kt-tools">
+        {['Alerts', 'Silences'].map((title, i) => (
+          <button
+            key={title}
+            aria-pressed={silences === !!i}
+            onClick={() => switchTo(!!i)}
+          >
+            {title} · {report.data?.[title.toLowerCase()]?.length ?? '—'}
+          </button>
+        ))}
+      </div>
+      <div className="kt-scroll">
+        <Results report={report}>
+          {!rows.length ? (
+            <div className="kt-empty">
+              <Bell size={22} />
+              No matching {silences ? 'silences' : 'alerts'}
+            </div>
+          ) : (
+            rows.map((r, i) => {
+              const Mark = silences ? PauseCircle : Bell
+              return (
+                <button
+                  className="kt-row"
+                  key={r.id || r.fingerprint || i}
+                  onClick={() => view(r)}
+                >
+                  <Mark
+                    size={17}
+                    className={
+                      silences
+                        ? 'muted'
+                        : r.labels?.severity === 'critical'
+                          ? 'red'
+                          : 'gold'
+                    }
+                  />
+                  <span className="kt-cut">
+                    <strong>
+                      {silences ? r.comment : r.labels?.alertname || 'Alert'}
+                    </strong>
+                    <small>
+                      {silences
+                        ? 'Ends ' + when(r.endsAt)
+                        : r.annotations?.summary ||
+                          r.labels?.instance ||
+                          when(r.startsAt)}
+                    </small>
+                  </span>
+                  <span>{r.status?.state || r.labels?.severity}</span>
+                  <ChevronRight size={14} />
+                </button>
+              )
+            })
+          )}
+        </Results>
+      </div>
+      <Status report={report} />
+      {detail && (
+        <Layer
+          title={silences ? 'Silence details' : 'Alert details'}
+          close={() => view(null)}
+        >
+          <div className="kt-tools">
+            {(!silences || detail.status?.state !== 'expired') && (
+              <button
+                onClick={() =>
+                  form(silences ? { silence: detail } : { alert: detail })
+                }
+              >
+                {silences ? 'Expire silence' : 'Silence alert'}
+              </button>
+            )}
+            <Evidence ask={ask} value={detail} />
+          </div>
+          <pre>{json(detail)}</pre>
+        </Layer>
+      )}
+      {edit && (
+        <Silence
+          {...edit}
+          namespace={namespace}
+          endpoint={report.data?.endpoint || selected}
+          call={call}
+          notify={notify}
+          refresh={() => {
+            view(null)
+            report.reload()
+          }}
+          close={() => form(null)}
+        />
+      )}
+    </div>
+  )
+}
+
+const incidentMarks = {
+  event: [Activity, 'blue'],
+  warning: [TriangleAlert, 'gold'],
+  restart: [RotateCcw, 'red'],
+  rollout: [GitCompare, 'purple'],
+  config: [Settings2, 'purple'],
+  log: [SquareTerminal, 'blue'],
+  throttle: [ChartNoAxesCombined, 'gold'],
+}
+function Timeline({ call, obj, scope, openResource, ask }) {
+  const [minutes, set] = useState(60)
+  const [filter, pick] = useState(''),
+    [query, search] = useState('')
+  const [detail, inspect] = useState(null),
+    [podsVisible, toggle] = useState(false)
+  const report = useReport(call, {
+    op: 'telemetry.investigate',
+    minutes,
+    uid: obj?.metadata?.uid,
+  })
+  const { data } = report
+  const pods = data?.pods || []
+  const incidents = useMemo(
+    () =>
+      [...(data?.timeline || [])].sort(
+        (a, b) => Date.parse(b.time) - Date.parse(a.time),
+      ),
+    [data],
+  )
+  const rows = incidents.filter(
+    (r) =>
+      (!filter || r.type === filter) &&
+      [r.title, r.detail, r.pod]
+        .join(' ')
+        .toLowerCase()
+        .includes(query.toLowerCase()),
+  )
+  const link = (pod) => openResource('pods', pod, scope.namespace)
+  return (
+    <div className="kt-page">
+      <div className="kt-tools">
+        <Range minutes={minutes} set={set} />
+        <select
+          value={filter}
+          aria-label="Incident type"
+          onChange={(e) => pick(e.target.value)}
+        >
+          <option value="">All signals</option>
+          {Object.keys(incidentMarks).map((k) => (
+            <option key={k} value={k}>
+              {k[0].toUpperCase() + k.slice(1)}
+            </option>
+          ))}
+        </select>
+        <SearchBox
+          value={query}
+          set={search}
+          placeholder="Find a signal or pod"
+        />
+        <button disabled={!pods.length} onClick={() => toggle(true)}>
+          <Box size={14} />
+          Pods · {pods.length}
+        </button>
+      </div>
+      <div className="kt-scroll">
+        <Results report={report}>
+          {data?.series?.length > 0 && (
+            <>
+              <div className="kt-strip kt-caption">
+                <h4>Workload history</h4>
+                <small>{sourceNames[data.source] || data.source}</small>
+              </div>
+              <Charts series={data.series} />
+            </>
+          )}
+          <div className="kt-strip kt-caption">
+            <h4>Incident timeline · {rows.length}</h4>
+            <small>Newest first</small>
+          </div>
+          {!rows.length && (
+            <div className="kt-empty">
+              <Clock3 />
+              No matching signals in this window
+            </div>
+          )}
+          {rows.map((r, i) => {
+            const [Mark, tone] = incidentMarks[r.type] || incidentMarks.event
+            return (
+              <button
+                className="kt-row kt-event"
+                key={i}
+                onClick={() => inspect(r)}
+              >
+                <time title={when(r.time)}>
+                  {minutes >= 1440 && (
+                    <small>
+                      {new Date(r.time).toLocaleDateString(undefined, {
+                        month: 'short',
+                        day: 'numeric',
+                      })}
+                    </small>
+                  )}
+                  {clock(r.time)}
+                </time>
+                <span className={'kt-bead ' + tone}>
+                  <Mark size={15} />
+                </span>
+                <span className="kt-cut">
+                  <strong>{r.title}</strong>
+                  <small>{[r.pod, r.detail].filter(Boolean).join(' · ')}</small>
+                </span>
+                <small className={'kt-kind ' + tone}>{r.type}</small>
+                <ChevronRight size={14} />
+              </button>
+            )
+          })}
+        </Results>
+      </div>
+      <Status report={report}>
+        {data && (
+          <Evidence
+            ask={ask}
+            value={{
+              resource: scope.name,
+              minutes,
+              source: data.source,
+              warnings: data.warnings,
+              signals: rows.slice(0, 10),
+            }}
+          />
+        )}
+      </Status>
+      {detail && (
+        <Layer title={detail.title} close={() => inspect(null)}>
+          <small>
+            {when(detail.time)} · {detail.type}
+          </small>
+          <pre>{detail.detail}</pre>
+          <div className="kt-tools">
+            {detail.pod && pods.some((p) => p.name === detail.pod) && (
+              <button className="kt-action" onClick={() => link(detail.pod)}>
+                {detail.pod}
+                <ArrowUpRight size={15} />
+              </button>
+            )}
+            <Evidence ask={ask} value={detail} />
+          </div>
+        </Layer>
+      )}
+      {podsVisible && (
+        <Layer title="Current pods" close={() => toggle(false)}>
+          {pods.map((p) => (
+            <button
+              className="kt-row"
+              key={p.name}
+              onClick={() => link(p.name)}
+            >
+              <Box size={15} />
+              <span className="kt-cut">
+                <strong>{p.name}</strong>
+                <small>
+                  {format(p.cpu, 'cores')} · {format(p.memory, 'bytes')} ·{' '}
+                  {p.restarts ?? '—'} restarts
+                </small>
+              </span>
+              <ArrowUpRight size={15} />
+            </button>
+          ))}
+        </Layer>
+      )}
+    </div>
+  )
+}
+
+const tabs = {
+  Sources: Database,
+  Metrics: Activity,
+  Logs: SquareTerminal,
+  Traces: Waypoints,
+  Alerts: Bell,
+}
+function Monitoring(props) {
+  const [tab, select] = useState('Sources')
+  const [visited, keep] = useState({ Sources: true })
+  const [backend, setBackend] = useState('')
+  const report = useReport(props.call, { op: 'telemetry.discover' })
+  const lastRefresh = useRef(props.version)
+  useEffect(() => {
+    if (lastRefresh.current !== props.version) {
+      lastRefresh.current = props.version
+      report.reload()
+    }
+  }, [props.version])
+  function open(title, id) {
+    if (title === 'Metrics' && id) setBackend(id)
+    keep((v) => ({ ...v, [title]: true }))
+    select(title)
+  }
+  const shared = { ...props, sources: report.data?.sources || [] }
+  return (
+    <>
+      <div className="kt-tabs" role="group" aria-label="Monitoring views">
+        {Object.entries(tabs).map(([name, Icon]) => (
+          <button
+            key={name}
+            aria-pressed={tab === name}
+            onClick={() => open(name)}
+          >
+            <Icon size={15} />
+            {name}
+          </button>
+        ))}
+      </div>
+      {Object.keys(visited).map((name) => (
+        <div key={name} className="kt-view" hidden={name !== tab}>
+          {name === 'Sources' ? (
+            <Sources
+              report={report}
+              call={props.call}
+              open={open}
+              go={props.go}
+            />
+          ) : name === 'Metrics' ? (
+            <Query {...shared} key={backend} selected={backend} />
+          ) : name === 'Logs' ? (
+            <Query {...shared} logs />
+          ) : name === 'Traces' ? (
+            <Traces {...shared} />
+          ) : (
+            <Alerts {...shared} />
+          )}
+        </div>
+      ))}
+    </>
+  )
+}
+
+export default function Telemetry(props) {
+  return (
+    <div className="kt kt-panel">
+      {props.mode === 'timeline' ? (
+        <Timeline {...props} />
+      ) : (
+        <Monitoring {...props} />
+      )}
+    </div>
+  )
+}

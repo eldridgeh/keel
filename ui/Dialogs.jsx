@@ -13,6 +13,13 @@ import {
 } from 'lucide-react'
 import { handoff, basics, health } from './model.js'
 
+import Access from './Access.jsx'
+import Fleet from './Fleet.jsx'
+import Topology from './Topology.jsx'
+import Telemetry from './Telemetry.jsx'
+import Monitor from './Monitor.jsx'
+import Objects from './Objects.jsx'
+import { views, resourceViews } from './features.js'
 import Ops from './Ops.jsx'
 import { Edit, revisionDiff } from './Inspector.jsx'
 
@@ -28,7 +35,32 @@ export function Icon({ label, icon: Icon, styleName = '', ...args }) {
     </button>
   )
 }
-function Sheet({ close, title, children, back, busy }) {
+const panels = {
+  overview: Fleet,
+  node: Fleet,
+  scheduling: Fleet,
+  network: Topology,
+  storage: Topology,
+  monitoring: Telemetry,
+  timeline: Telemetry,
+  setup: Monitor,
+  access: Access,
+  data: Objects,
+  schema: Objects,
+  jobs: Objects,
+  scaling: Objects,
+}
+function Sheet({
+  close,
+  title,
+  children,
+  back,
+  busy,
+  detail,
+  covered,
+  icon: Glyph,
+}) {
+  const id = React.useId()
   const ref = useRef()
   useLayoutEffect(() => {
     const d = ref.current
@@ -38,13 +70,16 @@ function Sheet({ close, title, children, back, busy }) {
   }, [])
   return (
     <dialog
-      className="sheet"
+      className={detail ? 'sheet featureSheet' : 'sheet'}
       ref={ref}
       onCancel={(e) => {
+        if (e.target !== e.currentTarget) return
         e.preventDefault()
         if (!busy) (back || close)()
       }}
-      aria-labelledby="sheetTitle"
+      aria-labelledby={id}
+      inert={covered}
+      aria-hidden={covered || undefined}
     >
       <div className="row sheetHead">
         {back && (
@@ -55,9 +90,11 @@ function Sheet({ close, title, children, back, busy }) {
             onClick={back}
           />
         )}
-        <h2 id="sheetTitle" className="grow">
-          {title}
-        </h2>
+        {Glyph && <Glyph className="blue" size={21} />}
+        <div className="grow">
+          <h2 id={id}>{title}</h2>
+          {detail && <small title={detail}>{detail}</small>}
+        </div>
         <Icon icon={X} label="Close" disabled={busy} onClick={close} />
       </div>
       <div className="sheetBody">{children}</div>
@@ -80,13 +117,14 @@ function Agents({ call, scope, obj, pods, evidence, submit, busy, notify }) {
   const area = useRef()
   const pod = pods.find((p) => health(p)[0] === 'red') || pods[0]
   const sensitive = obj.kind === 'Secret'
-  const choices = sensitive
-    ? []
-    : [
-        'Events',
-        ...(pod ? ['Logs'] : []),
-        ...(obj.kind === 'Deployment' ? ['Revision diff'] : []),
-      ]
+  const choices =
+    sensitive || obj.kind === 'Cluster'
+      ? []
+      : [
+          'Events',
+          ...(pod ? ['Logs'] : []),
+          ...(obj.kind === 'Deployment' ? ['Revision diff'] : []),
+        ]
   useEffect(() => {
     let live = true
     call({ op: 'targets' })
@@ -433,6 +471,32 @@ export default function Dialogs(props) {
     setNamespace,
   } = props
   const { mode, evidence, pod } = modal
+  const Feature = panels[mode]
+  const back = modal.parent
+    ? () => show(modal.parent)
+    : modal.from
+      ? () => show({ mode: modal.from })
+      : null
+  const push = (child, details = {}) =>
+    show({
+      mode: child,
+      parent: modal,
+      from: mode,
+      global: mode === 'tools' || modal.global,
+      ...details,
+    })
+  const globalMode = modal.global && !!Feature
+  const featureScope = React.useMemo(
+    () =>
+      globalMode
+        ? { ...scope, namespace: props.namespace, name: '', kind: '' }
+        : scope,
+    [scope, globalMode, props.namespace],
+  )
+  const featureCall = React.useCallback(
+    (a) => call({ ...featureScope, ...a }),
+    [call, featureScope],
+  )
   const [busy, setBusy] = useState(false)
   const [paste, setPaste] = useState(false),
     [source, setSource] = useState('')
@@ -485,14 +549,18 @@ export default function Dialogs(props) {
       />
     )
   const menu = (items) => (
-    <div className="stack options">
+    <div className={'stack options ' + (mode === 'tools' ? 'toolMenu' : '')}>
       {items.filter(Boolean).map(([id, label]) => (
         <button
           key={id}
           className={'item ' + (id === 'delete' ? 'danger' : '')}
-          onClick={() => show({ mode: id, from: mode })}
+          onClick={() => push(id)}
         >
-          <span className="grow">{label || headings[id]}</span>
+          {views[id] &&
+            React.createElement(views[id][1], { size: 17, className: 'blue' })}
+          <span className="grow">
+            {label || headings[id] || views[id]?.[0]}
+          </span>
           <ChevronRight size={15} />
         </button>
       ))}
@@ -500,12 +568,45 @@ export default function Dialogs(props) {
   )
   return (
     <Sheet
-      title={headings[mode]}
+      title={headings[mode] || views[mode]?.[0]}
+      icon={views[mode]?.[1]}
+      covered={props.covered}
+      detail={
+        Feature &&
+        [
+          scope.context,
+          ['setup', 'overview'].includes(mode)
+            ? 'Cluster'
+            : featureScope.namespace ||
+              (globalMode ? 'All namespaces' : 'Cluster'),
+          featureScope.name,
+        ]
+          .filter(Boolean)
+          .join('  /  ')
+      }
       close={close}
       busy={busy}
-      back={modal.from ? () => show({ mode: modal.from }) : null}
+      back={back}
     >
-      {mode === 'config' ? (
+      {Feature ? (
+        <Feature
+          {...props}
+          setBusy={setBusy}
+          mode={mode}
+          scope={featureScope}
+          obj={globalMode ? undefined : obj}
+          pods={globalMode ? [] : pods}
+          call={featureCall}
+          go={(id) => push(id)}
+          ask={(evidence) =>
+            push('agents', {
+              evidence:
+                typeof evidence === 'string' ? evidence.slice(0, 3600) : '',
+              global: globalMode,
+            })
+          }
+        />
+      ) : mode === 'config' ? (
         <form
           className="stack"
           onSubmit={(e) => {
@@ -611,9 +712,31 @@ export default function Dialogs(props) {
       ) : mode === 'agents' ? (
         <Agents
           {...{ call, scope, obj, pods, evidence, submit, busy, notify }}
+          {...(modal.global
+            ? {
+                obj: { kind: 'Cluster', metadata: { name: scope.context } },
+                scope: {
+                  ...scope,
+                  kind: '',
+                  name: '',
+                  namespace: props.namespace,
+                },
+                pods: [],
+              }
+            : {})}
         />
       ) : mode === 'tools' ? (
         menu([
+          ...(scope.context
+            ? [
+                'overview',
+                'monitoring',
+                'network',
+                'storage',
+                'access',
+                'setup',
+              ].map((id) => [id])
+            : []),
           ['config'],
           scope.context && ['create', 'Apply a manifest'],
           scope.context && ['helm'],
@@ -621,6 +744,10 @@ export default function Dialogs(props) {
         ])
       ) : mode === 'actions' ? (
         menu([
+          ...resourceViews(obj, scope.kind).map((id) => [id]),
+          kind !== 'Pod' &&
+            kind !== 'Node' &&
+            pods.length > 0 && ['scheduling'],
           ['agents'],
           [
             'Deployment',
@@ -646,7 +773,7 @@ export default function Dialogs(props) {
             <button
               className="item"
               key={p.metadata.uid}
-              onClick={() => show({ mode: 'exec', pod: p, from: 'pod' })}
+              onClick={() => push('exec', { pod: p })}
             >
               <Network size={16} />
               {p.metadata.name}

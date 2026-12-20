@@ -3,8 +3,8 @@
 import { execFile } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
 import { createReadStream } from 'node:fs'
-import { lstat, mkdir, rename, rm, writeFile } from 'node:fs/promises'
-import { homedir } from 'node:os'
+import { lstat, mkdir, mkdtemp, rename, rm, writeFile } from 'node:fs/promises'
+import { homedir, tmpdir } from 'node:os'
 import { delimiter, isAbsolute, join, resolve } from 'node:path'
 import { promisify } from 'node:util'
 import { gunzip, inflateRaw } from 'node:zlib'
@@ -317,5 +317,57 @@ export async function helm(a) {
     }
     default:
       throw Error('Unknown Helm operation.')
+  }
+}
+
+// The setup catalog supplies the archive URL and SHA-256 from its upstream
+// index.yaml. No global Helm repository is added or updated. Both operations
+// run against the same pinned package, with user values supplied on stdin.
+export async function pinnedChart(a, chart, kubeVersion) {
+  const signal = AbortSignal.any([life.signal, AbortSignal.timeout(30000)])
+  const response = await fetch(chart.source, { signal })
+  if (!response.ok)
+    throw Error('Could not fetch ' + chart.chart + ' · HTTP ' + response.status)
+  const archive = Buffer.from(await response.arrayBuffer())
+  if (digest(archive) !== chart.sha256)
+    throw Error(
+      'The chart does not match its upstream SHA-256. Download stopped.',
+    )
+  const folder = await mkdtemp(join(tmpdir(), 'keel-chart-'))
+  try {
+    const path = join(folder, 'chart.tgz')
+    await writeFile(path, archive, { flag: 'wx', mode: 0o600, signal })
+    const flags = [
+      '--kube-context',
+      text(a.context, 'context'),
+      '-n',
+      id(a.namespace, 'namespace'),
+    ]
+    const args = [id(a.release, 'release'), path, ...flags]
+    if (chart.exclusions)
+      args.push(
+        '--set',
+        chart.exclusions.map((key) => key + '.enabled=false').join(','),
+      )
+    if (a.values?.trim()) args.push('-f', '-')
+    signal.throwIfAborted()
+    if (a.op === 'monitor.preview')
+      return await invoke(
+        a,
+        [
+          'template',
+          ...args,
+          '--include-crds',
+          '--skip-tests',
+          '--kube-version',
+          text(kubeVersion, 'Kubernetes version'),
+        ],
+        a.values,
+      )
+    if (a.op !== 'monitor.install') throw Error('Unknown chart operation.')
+    if (a.createNamespace === true) args.push('--create-namespace')
+    await invoke(a, ['install', ...args], a.values)
+  } finally {
+    await rm(folder, { recursive: true, force: true })
   }
 }

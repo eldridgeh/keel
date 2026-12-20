@@ -26,7 +26,7 @@ Use **Cluster tools → Kubeconfig**. Leave the path blank for the usual default
 
 A self-contained config with a bearer token or client certificate works directly. If your config uses an external login command, the specified helper and login must already work on the host. For example, an [EKS exec config](https://docs.aws.amazon.com/eks/latest/userguide/create-kubeconfig.html) that invokes `aws eks get-token` requires the AWS CLI. A k3s config copied from another machine needs a reachable server address and a matching certificate.
 
-CPU and memory require a cluster that exposes the Metrics API. When it is missing, the rest of Keel remains available.
+Live CPU and memory samples in Overview use the Kubernetes Metrics API. The timeline can also query a metrics store. Keel works without either source and never deploys monitoring on connection.
 
 ## Investigate and act
 
@@ -39,6 +39,38 @@ CPU and memory require a cluster that exposes the Metrics API. When it is missin
 
 ![Combined pod logs with severity and structured entries](assets/logs.png)
 
+## Cluster and resource views
+
+Open **Cluster tools** in the top bar. The same menu works when the Orca sidebar is narrow. Resource-specific views also appear under **Resource actions**. Back and Escape return to the previous view.
+
+| View | What it shows and does |
+| --- | --- |
+| Cluster overview | Node readiness and pressure, current usage, requests, capacity and pending or unhealthy Pods across namespaces. Select a node to edit labels or taints, cordon, uncordon or drain. Drain makes one pass with the Eviction API and reports blocked, skipped and remaining Pods. |
+| Scheduling | Compare a Pod with each node using requests, available capacity, selectors, affinity and tolerations. Kubernetes events supply the scheduler's explanation. Local estimates cannot reproduce binding, preemption or custom scheduler decisions. |
+| Network paths | Follow declared Ingress and Gateway API routes through Services and EndpointSlices to Pods and selecting NetworkPolicies. These are configuration relationships. Actual traffic can differ. |
+| Storage | Follow claims, volumes, StorageClasses and snapshots. Expand a supported claim, request a snapshot or restore to a new claim. Snapshot APIs and a compatible CSI driver must exist. |
+| Permissions | Inspect your namespace rules, trace role bindings, or check a verb against a named resource and subresource. A named subject check requires SubjectAccessReview access and evaluates the supplied groups. |
+| Autoscaling and Job history | Inspect HPA targets, current utilization and retained scale events. Inspect Jobs and CronJobs, change a schedule, suspend, resume, or launch a new execution. |
+| Edit keys and Resource schema | Edit ConfigMap and Secret keys with version checks. Custom resource views use the installed CRD schema and printer columns. Complex values use JSON. Review a server dry run before saving a custom field. |
+
+## Monitoring and incident history
+
+Open **Monitoring** to discover sources using the current Kubernetes connection. Keel looks for conventional Service names, labels and ports. It reports inaccessible or unavailable sources separately. Service queries need access to the Kubernetes Service proxy. Kubelet reads use the node proxy. The cluster still enforces access. A namespace in the header does not constrain a custom PromQL or LogsQL query. Include the appropriate labels in the query.
+
+- **Sources** lists Metrics Server, Node Exporter, kube-state-metrics and kubelet/cAdvisor. Inspect live samples without a time-series store. A Node Exporter Service can return a different node on each request.
+- **Metrics**, **Logs** and **Traces** query Prometheus or VictoriaMetrics, VictoriaLogs, and the VictoriaTraces Jaeger API. **Alerts** shows Alertmanager alerts and silences, with controls to create and expire silences.
+- **Timeline** combines retained workload events, rollout revisions, configuration metadata, container exits, logs and historical CPU, memory and throttling. It follows owner UIDs and uses up to 25 retained Pods for history. Time-series and log correlation depend on labels and retention. Keel reports missing evidence and falls back to Kubernetes logs where possible. It has no independent history database.
+
+![Incident timeline for a checkout deployment with CPU throttling, restarts and logs](assets/timeline.png)
+
+### Optional setup
+
+**Monitoring → Set up monitoring** lists eight upstream Helm charts. Select a missing component, review its version, namespace, release name and values, and choose **Review changes**. Keel verifies the archive digest and renders a local resource inventory. **Install chart** submits the release after a fresh discovery check. Manage upgrades and removal under **Helm**. Cluster administrators can also install components independently.
+
+![Monitoring setup catalog with existing sources and an available chart](assets/monitoring.png)
+
+The catalog includes Metrics Server, Node Exporter, kube-state-metrics, Prometheus, VictoriaMetrics, VictoriaLogs, VictoriaTraces and Alertmanager. Kubelet is part of the node. Prometheus installs its server separately so that it does not also deploy exporters or Alertmanager. The Victoria charts deploy single-node stores. They need data from your scrapers, log collectors and instrumented applications. Notifications require alert rules and configured receivers. A reachable backend can be empty. Preview downloads come from the [Kubernetes](https://kubernetes-sigs.github.io/metrics-server/), [Prometheus Community](https://prometheus-community.github.io/helm-charts/) and [VictoriaMetrics](https://victoriametrics.github.io/helm-charts/) chart projects. Versions and SHA-256 digests are in [the catalog](src/monitor.mjs).
+
 ## Agents and MCP
 
 **Ask agent** opens a draft. Choose a local bot or a workspace agent. Add events, recent logs or a revision diff where available. Actions on individual views can include that view's excerpt. **Preview handoff** gathers the requested evidence into an editable message. Copy it or choose **Send**. A bot receives a one-time automation scheduled about 30 seconds ahead with results in chat. Keel looks for Orca's own bot command in the application and on the host. A workspace handoff starts an agent configured on that workspace's host through Orca's launch API.
@@ -49,15 +81,28 @@ Keel contributes **keel-kubernetes** under **Settings → MCP servers → From p
 
 The server uses the panel's kubeconfig on the same host. The worker writes its runtime paths and the last saved selection under `~/.config/keel/` for the same OS user. This metadata is shared across profiles for that user. A remote VM has its own home directory. The server reads the selection on each call, and cluster operations take an explicit context.
 
-- `keel_selection` identifies the current resource, including its namespace and UID. `keel_contexts` lists available contexts without credentials.
+- `keel_selection` reports the last panel view, its namespace and the underlying resource selection, including its UID. `keel_contexts` lists available contexts without credentials.
 - Agents can discover resources, read objects and logs, inspect events, compare manifests, query metrics and examine Helm releases.
 - Tools can also execute commands, apply or delete resources, scale, restart, roll back and start a Job. Enabling MCP grants direct tool access within the selected kubeconfig's permissions. The review step in **Ask agent** applies to the outgoing message only.
 
+The bundled server advertises 71 tools. The panel and agents share the same implementation for every new view.
+
+| MCP family | Typical use |
+| --- | --- |
+| `keel_fleet_*` | Inspect capacity, explain a pending Pod or manage a node. |
+| `keel_topology_*` | Trace network paths and storage, expand a PVC, take a snapshot or restore it. |
+| `keel_access_*` | Check permissions, inspect rules and resolve bindings. |
+| `keel_objects_*` | Inspect scaling and jobs, manage schedules, read or edit keys and custom fields. |
+| `keel_telemetry_*` | Discover sources, inspect samples, run queries, investigate an incident and manage silences. |
+| `keel_monitor_*` | List optional components, preview an installation and install the reviewed chart. |
+
+For example, an agent can call `keel_selection`, then `keel_telemetry_investigate` with the selected context, namespace, kind, name and UID. For setup, `keel_monitor_catalog` lists charts. `keel_monitor_preview` returns the plan and a confirmation value tied to its inputs. `keel_monitor_install` requires the same inputs and confirmation. The token checks consistency. An agent with tool access can obtain and use it directly. Orca controls which agents have access. General Helm operations and repository changes are also available through MCP. Port forwards started over MCP last for that server session and are separate from panel forwards.
+
 ## Access and data
 
-Keel is a trusted worker running as your OS user. It asks Orca for plugin storage, workspace reads and agent launches. Kubernetes authorization is enforced by the cluster. The plugin can perform real writes, including applying manifests and removing resources. The worker keeps navigation settings in Orca's plugin storage and runs local processes for Helm, configured credential helpers and bot handoffs. Logs and sample history are held in memory. There is no Keel backend, telemetry or account.
+Keel is a trusted worker running as your OS user. It asks Orca for plugin storage, workspace reads and agent launches. Kubernetes authorization is enforced by the cluster. The plugin can perform real writes, including applying manifests and removing resources. The worker keeps navigation settings in Orca's plugin storage and runs local processes for Helm, configured credential helpers and bot handoffs. Logs and sample history are held in memory. Keel has no hosted backend, user analytics or account. Optional monitoring systems store the data sent to them according to their own settings.
 
-Agent drafts exclude raw Secret evidence and kubeconfig file contents. Logs, diffs, other manifests and paths can still reveal private information. Check the final text before sending. The local bot CLI receives the prompt as an argument. Orca and the chosen provider may retain messages and automation history.
+Agent drafts exclude raw Secret evidence and kubeconfig file contents. An agent with MCP access can read Secrets directly if its kubeconfig permits that. Logs, diffs, other manifests and paths can still reveal private information. Check the final text before sending. The local bot CLI receives the prompt as an argument. Orca and the chosen provider may retain messages and automation history.
 
 ## Develop
 
@@ -84,6 +129,6 @@ orca plugin release-entry .
 
 ## Publishing
 
-The community directory indexes a public repository with the `orca-plugin` topic and a version tag matching the manifest. This version corresponds to `v1.0.0`. See [Orca's listing requirements](https://orca.dev/plugins/add) and [Keel's listing status](https://orca.dev/plugins/eldridgeh/keel).
+The community directory indexes a public repository with the `orca-plugin` topic and a version tag matching the manifest. This version corresponds to `v1.1.0`. See [Orca's listing requirements](https://orca.dev/plugins/add) and [Keel's listing status](https://orca.dev/plugins/eldridgeh/keel).
 
 [Apache License 2.0](LICENSE)

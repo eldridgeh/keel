@@ -35,6 +35,7 @@ import './theme.css'
 import Overview from './Overview.jsx'
 import Inspector from './Inspector.jsx'
 import Dialogs, { Icon } from './Dialogs.jsx'
+import { views, resourceViews } from './features.js'
 import { run } from './bridge.js'
 import { basics, health, identity, related } from './model.js'
 
@@ -176,7 +177,25 @@ function App() {
       }),
     [],
   )
-  const tools = (mode) => () => show({ mode })
+  const tools = (mode) => () =>
+    show({ mode, global: ['overview', 'monitoring'].includes(mode) })
+  const stack = []
+  for (let current = modal; current; current = current.parent)
+    stack.unshift(current)
+  const activePanel = stack.findLast((entry) => views[entry.mode])
+  const view = activePanel ? views[activePanel.mode][0] : tab
+  const viewNamespace = ['overview', 'setup'].includes(activePanel?.mode)
+    ? ''
+    : activePanel?.global
+      ? namespace
+      : scope.namespace
+  const contextual = resourceViews(obj, kind)
+  const shortcuts =
+    contextual[0] === 'timeline'
+      ? contextual
+          .filter((m) => !['network', 'storage'].includes(m))
+          .slice(0, 2)
+      : contextual.slice(0, 1)
   useLayoutEffect(() => {
     document.body.dataset.theme = theme
   }, [theme])
@@ -329,6 +348,8 @@ function App() {
     const save = () =>
       run({
         op: 'save',
+        view,
+        viewNamespace,
         uid: obj?.metadata.uid || '',
         config,
         context,
@@ -339,10 +360,22 @@ function App() {
         theme,
       }).catch((e) => notify(e, true))
     saving.current = saving.current.then(save)
-  }, [list.key, key, name, ns, theme, connected, list.error, targetKey])
-  function travel(changes, remember = true) {
+  }, [
+    list.key,
+    key,
+    name,
+    ns,
+    theme,
+    connected,
+    list.error,
+    targetKey,
+    view,
+    viewNamespace,
+  ])
+  function travel(changes, remember = true, returnModal = null) {
     if (remember) {
       history.current.push({
+        modal: returnModal,
         nav: { ...nav, name, ns, podView: podState.current },
         top: area.current?.scrollTop || 0,
         side: side.current?.scrollTop || 0,
@@ -374,21 +407,41 @@ function App() {
     area.current.scrollTop = restore.current?.top || 0
     if (restore.current) {
       side.current.scrollTop = restore.current.side
+      if (restore.current.modal) show(restore.current.modal)
       restore.current = null
     }
   }, [targetKey, tab, list.key, links.key])
   const go = (tab, pod = '') => travel({ name, ns, tab, pod })
-  const openResource = (o) => {
-    const row = resources.find((r) => r.kind === o.kind)
+  const openResource = (value, resourceName, resourceNs) => {
+    const o =
+      typeof value === 'string'
+        ? {
+            kind: value,
+            metadata: { name: resourceName, namespace: resourceNs },
+          }
+        : value
+    const row =
+      resources.find((r) => r.resource === o.kind) ||
+      resources.find(
+        (r) => r.kind === o.kind && r.apiVersion === o.apiVersion,
+      ) ||
+      resources.find(
+        (r) => r.kind === o.kind || r.resource.split('.')[0] === o.kind,
+      )
     if (!row) return notify('This resource kind is unavailable.', true)
-    travel({
-      namespace: o.metadata.namespace || namespace,
-      kind: row.resource,
-      name: nameOf(o),
-      ns: o.metadata.namespace || '',
-      filter: '',
-      attention: false,
-    })
+    close()
+    travel(
+      {
+        namespace: o.metadata.namespace || namespace,
+        kind: row.resource,
+        name: nameOf(o),
+        ns: o.metadata.namespace || '',
+        filter: '',
+        attention: false,
+      },
+      true,
+      modal,
+    )
   }
   const choose = (x) => {
     reset({ kind: x.resource })
@@ -482,6 +535,22 @@ function App() {
           </>
         )}
         <div className="grow" />
+        {connected &&
+          ['overview', 'monitoring'].map((id) => {
+            const [label, Glyph] = views[id]
+            return (
+              <button
+                key={id}
+                className="bare clusterShortcut"
+                title={label}
+                aria-label={label}
+                onClick={tools(id)}
+              >
+                <Glyph size={17} />
+                <span>{id === 'overview' ? 'Cluster' : label}</span>
+              </button>
+            )
+          })}
         <Icon
           label="Kubeconfig"
           icon={FolderKey}
@@ -702,6 +771,11 @@ function App() {
                   {x}
                 </button>
               ))}
+              {shortcuts.map((mode) => (
+                <button key={mode} className="quickView" onClick={tools(mode)}>
+                  {views[mode][0]}
+                </button>
+              ))}
             </nav>
             <div ref={area} className="content">
               {obj && linking && tab === 'Overview' ? (
@@ -803,12 +877,15 @@ function App() {
           </>
         )}
       </footer>
-      {modal && (
+      {stack.map((entry, index) => (
         <Dialogs
-          key={modal.mode}
+          key={index + entry.mode}
           {...{
             ...shared,
-            modal,
+            modal: entry,
+            covered: entry !== modal,
+            namespaces,
+            version,
             show,
             close,
             connect,
@@ -818,7 +895,7 @@ function App() {
             namespace,
           }}
         />
-      )}
+      ))}
       {toast && (
         <Toast item={toast} key={toast.id} clear={() => setToast(null)} />
       )}

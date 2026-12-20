@@ -1,3 +1,5 @@
+import Ajv from 'ajv'
+import { featureTools } from '../src/features.mjs'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
@@ -17,9 +19,22 @@ test(
     const old = process.env.HOME
     process.env.HOME = home
     const cfg = join(home, 'kube config')
-    const endpoint = createServer((req, res) => {
+    const reviews = []
+    const endpoint = createServer(async (req, res) => {
       const path = req.url.split('?')[0]
+      if (path.startsWith('/apis/authorization.k8s.io/v1/')) {
+        let body = ''
+        for await (const chunk of req) body += chunk
+        reviews.push(JSON.parse(body))
+        res.end(
+          JSON.stringify({ status: { allowed: true, reason: 'test fixture' } }),
+        )
+        return
+      }
       const json = {
+        '/api/v1/services': { items: [] },
+        '/api/v1/nodes': { items: [] },
+        '/api/v1/pods': { items: [] },
         '/api': { kind: 'APIVersions', versions: ['v1'] },
         '/apis': { kind: 'APIGroupList', groups: [] },
         '/api/v1': {
@@ -96,6 +111,8 @@ test(
       (
         await panel({
           op: 'save',
+          view: 'Timeline',
+          viewNamespace: 'cart',
           ...scope,
           uid: 'p-1',
           theme: 'dark',
@@ -118,6 +135,25 @@ test(
       }),
     )
     const list = await client.listTools()
+    const byName = new Map(list.tools.map((t) => [t.name, t]))
+    assert.equal(byName.size, list.tools.length)
+    const ajv = new Ajv({ strict: false })
+    for (const t of list.tools) {
+      assert.match(t.name, /^keel_[a-z0-9_]+$/)
+      ajv.compile(t.inputSchema)
+      assert.ok(!Object.hasOwn(t.inputSchema.properties, 'config'))
+    }
+    for (const [op, , required, , write] of featureTools) {
+      const tool = byName.get(
+        'keel_' +
+          op
+            .replaceAll('.', '_')
+            .replace(/[A-Z]/g, (c) => '_' + c.toLowerCase()),
+      )
+      assert.ok(tool, op)
+      assert.equal(tool.annotations.readOnlyHint, !write)
+      assert.deepEqual(tool.inputSchema.required, required)
+    }
     assert.ok(list.tools.find((t) => t.name === 'keel_exec'))
     assert.ok(list.tools.find((t) => t.name === 'keel_rollback'))
     const call = async (name, params = {}) => {
@@ -127,8 +163,35 @@ test(
       return JSON.parse(result.content[0].text)
     }
     assert.equal((await call('keel_selection')).uid, 'p-1')
+    assert.equal((await call('keel_selection')).view, 'Timeline')
     assert.equal((await call('keel_contexts')).current, 'sample')
     assert.equal((await call('keel_get', scope)).metadata.uid, 'p-1')
+    const { context } = scope
+    const review = { ...scope, verb: 'get', subresource: 'log' }
+    assert.equal((await call('keel_access_check', review)).allowed, true)
+    assert.equal(reviews[0].kind, 'SelfSubjectAccessReview')
+    assert.equal(reviews[0].spec.resourceAttributes.subresource, 'log')
+    await call('keel_access_check', {
+      ...review,
+      subject: 'system:serviceaccount:cart:bot',
+    })
+    assert.ok(reviews[1].spec.groups.includes('system:serviceaccounts:cart'))
+    assert.equal(
+      (await call('keel_telemetry_discover', { context })).sources.length,
+      9,
+    )
+    const catalog = await call('keel_monitor_catalog', { context })
+    assert.equal(catalog.components.filter((x) => x.chart).length, 8)
+    assert.deepEqual((await call('keel_fleet_summary', { context })).nodes, [])
+    const worker = JSON.parse(
+      (await panel({ op: 'monitor.catalog', config: cfg, context })).packed,
+    )
+    assert.deepEqual(worker, catalog)
+    const extra = await client.callTool({
+      name: 'keel_monitor_catalog',
+      arguments: { context, config: '/other' },
+    })
+    assert.equal(extra.isError, true)
     const invalid = await client.callTool({
       name: 'keel_delete',
       arguments: { ...scope, context: '' },

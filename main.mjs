@@ -1,3 +1,4 @@
+import { feature } from './src/features.mjs'
 import { cleanupHelm } from './src/helm.mjs'
 import { importConfig } from './src/import.mjs'
 import { randomUUID } from 'node:crypto'
@@ -34,7 +35,11 @@ async function route(a, orca, remember) {
     case 'send':
       return send(a, orca)
     default:
-      return a.op.startsWith('ops.') ? ops(a, orca) : cluster(a)
+      return a.op.startsWith('ops.')
+        ? ops(a, orca)
+        : a.op.includes('.')
+          ? feature(a)
+          : cluster(a)
   }
 }
 

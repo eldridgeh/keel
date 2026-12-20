@@ -1,3 +1,6 @@
+import Ajv from 'ajv'
+import { feature, featureTools } from './src/features.mjs'
+const ajv = new Ajv({ strict: false, ownProperties: true })
 import { Server } from '@modelcontextprotocol/sdk/server/index.js'
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import {
@@ -10,7 +13,7 @@ import { cleanupHelm } from './src/helm.mjs'
 import { selection } from './src/selection.mjs'
 
 const server = new Server(
-  { name: 'keel-kubernetes', version: '1.0.0' },
+  { name: 'keel-kubernetes', version: '1.1.0' },
   { capabilities: { tools: {} } },
 )
 const string = { type: 'string' }
@@ -42,13 +45,21 @@ const fields = {
   yaml: string,
   argv: { type: 'array', items: string, minItems: 1 },
   release: string,
+  remote: { type: 'integer', minimum: 1, maximum: 65535 },
+  local: { type: 'integer', minimum: 0, maximum: 65535 },
+  key: string,
+  version: string,
+  chart: string,
+  values: { type: 'string', description: 'Helm values in YAML.' },
+  repo: string,
+  url: string,
 }
 const scope = ['context', 'namespace']
 const named = [...scope, 'kind', 'name']
 const tools = [
   [
     'selection',
-    'Read the current Keel panel selection, including context and UID, without credentials.',
+    'Read Keel’s last panel view, viewNamespace and underlying resource selection, including context and UID, without credentials.',
   ],
   ['contexts', 'List contexts in the kubeconfig loaded by Keel.'],
   ['resources', 'Discover API resource kinds, including CRDs.', ['context']],
@@ -120,28 +131,109 @@ const tools = [
   ],
   ['ops.history', 'Read a Helm release history.', [...scope, 'release']],
   ['ops.values', 'Read user-defined Helm values.', [...scope, 'release']],
-].map(([op, description, required = [], optional = [], write = false]) => {
-  const name =
-    'keel_' +
-    op.replace('ops.', '').replace(/[A-Z]/g, (c) => '_' + c.toLowerCase())
-  const properties = Object.fromEntries(
-    [...required, ...optional].map((k) => [k, fields[k]]),
-  )
-  return {
+
+  [
+    'ops.forward',
+    'Open a loopback TCP port forward on the Orca host for this MCP session. Returns the local port.',
+    [...named, 'remote'],
+    ['local'],
+    true,
+  ],
+  ['ops.forwards', 'List the port forwards owned by this MCP session.'],
+  [
+    'ops.stop',
+    'Stop a port forward by key from keel_forwards.',
+    ['key'],
+    [],
+    true,
+  ],
+  [
+    'ops.install',
+    'Install a Helm chart in an existing namespace.',
+    [...scope, 'release', 'chart'],
+    ['version', 'values'],
+    true,
+  ],
+  [
+    'ops.upgrade',
+    'Upgrade a Helm release. Reuses existing values if values are omitted.',
+    [...scope, 'release', 'chart'],
+    ['version', 'values'],
+    true,
+  ],
+  [
+    'ops.uninstall',
+    'Uninstall a Helm release.',
+    [...scope, 'release'],
+    [],
+    true,
+  ],
+  [
+    'ops.rollback',
+    'Roll back a Helm release to an earlier revision.',
+    [...scope, 'release', 'revision'],
+    [],
+    true,
+  ],
+  ['ops.repos', 'List Helm chart repositories on the Orca host.'],
+  [
+    'ops.repoAdd',
+    'Add a Helm chart repository on the Orca host.',
+    ['repo', 'url'],
+    [],
+    true,
+  ],
+  [
+    'ops.repoRemove',
+    'Remove a Helm chart repository from the Orca host.',
+    ['repo'],
+    [],
+    true,
+  ],
+  ['ops.repoUpdate', 'Update the local Helm repository index.', [], [], true],
+  ...featureTools,
+].map(
+  ([
     op,
-    tool: {
-      name,
-      description,
-      inputSchema: {
-        type: 'object',
-        properties,
-        required,
-        additionalProperties: false,
+    description,
+    required = [],
+    optional = [],
+    write = false,
+    extra = {},
+  ]) => {
+    const name =
+      'keel_' +
+      op
+        .replace(/^ops\.(install|upgrade|uninstall|rollback)$/, 'helm_$1')
+        .replace(/^ops\./, '')
+        .replaceAll('.', '_')
+        .replace(/[A-Z]/g, (c) => '_' + c.toLowerCase())
+    const properties = Object.fromEntries(
+      [...required, ...optional].map((k) => {
+        const schema = extra[k] ?? fields[k]
+        if (!schema || ['op', 'config', '__proto__'].includes(k))
+          throw Error('Invalid schema for ' + op + '.' + k)
+        return [k, schema]
+      }),
+    )
+    return {
+      op,
+      tool: {
+        name,
+        description,
+        inputSchema: {
+          type: 'object',
+          properties,
+          required,
+          additionalProperties: false,
+        },
+        annotations: { readOnlyHint: !write },
       },
-      annotations: { readOnlyHint: !write },
-    },
-  }
-})
+    }
+  },
+)
+if (new Set(tools.map((t) => t.tool.name)).size !== tools.length)
+  throw Error('Duplicate MCP tool name.')
 server.setRequestHandler(ListToolsRequestSchema, async () => ({
   tools: tools.map((t) => t.tool),
 }))
@@ -154,14 +246,23 @@ server.setRequestHandler(CallToolRequestSchema, async ({ params }) => {
       tool: { inputSchema },
     } = spec
     const args = params.arguments || {}
-    for (const key of inputSchema.required)
+    // Validate the declared schemas, including nested form data and matchers.
+    // Compile lazily so startup is independent of the number of tools.
+    const valid = (spec.validate ??= ajv.compile(inputSchema))
+    if (!valid(args))
+      throw Error('Invalid arguments. ' + ajv.errorsText(valid.errors))
+    for (const key of inputSchema.required) {
       if (
-        args[key] == null ||
-        (!args[key] && key !== 'namespace' && key !== 'replicas')
+        typeof args[key] === 'string' &&
+        !args[key].trim() &&
+        key !== 'namespace'
       )
         throw Error('Provide ' + key + '.')
+    }
     const {
       config = '',
+      view,
+      viewNamespace,
       context,
       namespace,
       ns,
@@ -169,33 +270,30 @@ server.setRequestHandler(CallToolRequestSchema, async ({ params }) => {
       name,
       uid,
     } = await selection()
-    const a = { op, config }
+    const a = { ...args, op, config }
     if (op === 'rollback') a.kind = 'deployments.apps'
-    for (const [key, type] of Object.entries(inputSchema.properties)) {
-      if (!(key in args)) continue
-      const value = args[key]
-      if (
-        type.type === 'integer'
-          ? !Number.isInteger(value) || value < type.minimum
-          : type.type === 'array'
-            ? !Array.isArray(value) ||
-              !value.every((v) => typeof v === 'string')
-            : typeof value !== type.type
-      )
-        throw Error('Invalid ' + key + '.')
-      a[key] = value
-    }
     const value =
       op === 'selection'
-        ? { context, namespace: ns || namespace, kind, name, uid }
+        ? {
+            context,
+            namespace: ns || namespace,
+            kind,
+            name,
+            uid,
+            view,
+            viewNamespace,
+          }
         : op.startsWith('ops.')
           ? await ops(a)
-          : await cluster(a)
+          : op.includes('.')
+            ? await feature(a)
+            : await cluster(a)
     return {
       content: [
         {
           type: 'text',
-          text: typeof value === 'string' ? value : JSON.stringify(value),
+          text:
+            typeof value === 'string' ? value : JSON.stringify(value ?? null),
         },
       ],
     }
