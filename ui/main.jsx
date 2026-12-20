@@ -1,3 +1,4 @@
+import Workspace, { ViewIcon, viewLabel } from './Workspace.jsx'
 import React, {
   useState,
   useRef,
@@ -123,7 +124,7 @@ function Notice(props) {
   }, [])
   return host && createPortal(<Toast {...props} />, host)
 }
-function App() {
+function App({ selection, move }) {
   const [nav, setNav] = useState(initial),
     [contexts, setContexts] = useState([]),
     [resources, setResources] = useState(basics),
@@ -370,10 +371,17 @@ function App() {
   useEffect(() => {
     async function init() {
       try {
-        const s = await run({ op: 'settings' })
+        const s = selection?.nav || (await run({ op: 'settings' }))
         if (s.theme) setTheme(s.theme)
         setNav((n) => ({ ...n, config: s.config || '' }))
         await connect(s.config || '', s)
+        if (selection) {
+          restore.current = selection
+          history.current = selection.history
+          podState.current = s.podView
+          watch(selection.auto)
+          collapse(selection.hidden)
+        }
       } catch (e) {
         notify(e, true)
       } finally {
@@ -381,7 +389,7 @@ function App() {
       }
     }
     init()
-  }, [connect, notify])
+  }, [connect, notify, selection])
   useEffect(() => {
     if (!connected) return
     let alive = true
@@ -767,6 +775,33 @@ function App() {
             icon={Settings2}
             label="Cluster tools"
             onClick={tools('tools')}
+          />
+          <Icon
+            icon={ViewIcon}
+            label={viewLabel}
+            disabled={starting || expired}
+            onClick={async () => {
+              try {
+                await saving.current
+                await move({
+                  nav: {
+                    ...nav,
+                    name,
+                    ns,
+                    theme,
+                    podView: podState.current ?? nav.podView,
+                  },
+                  history: history.current.map(({ modal, ...entry }) => entry),
+                  auto,
+                  hidden,
+                  count: items.length,
+                  top: area.current?.scrollTop || 0,
+                  side: side.current?.scrollTop || 0,
+                })
+              } catch (e) {
+                notify(e, true)
+              }
+            }}
           />
         </header>
         {connected ? (
@@ -1159,4 +1194,6 @@ function App() {
     </PermissionsProvider>
   )
 }
-createRoot(document.getElementById('root')).render(<App />)
+createRoot(document.getElementById('root')).render(
+  <Workspace App={App} Mark={Mark} />,
+)

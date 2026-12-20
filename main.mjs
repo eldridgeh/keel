@@ -1,3 +1,4 @@
+import { workspaceViews } from './src/workspace.mjs'
 import { openConfig, verifyBinding, withBinding } from './src/client.mjs'
 import { feature } from './src/features.mjs'
 import { cleanupHelm } from './src/helm.mjs'
@@ -99,6 +100,7 @@ function page(data) {
 }
 
 export default function activate(orca, remember) {
+  const view = workspaceViews(orca)
   orca.panels.handle('keel.request', async (input) => {
     try {
       if (input.op === 'more') return page(take(input.id, 'out'))
@@ -107,6 +109,7 @@ export default function activate(orca, remember) {
         return { id: keep(data, 'in') }
       }
       const a = input.op === 'finish' ? JSON.parse(take(input.id, 'in')) : input
+      if (a.op?.startsWith('view.')) return page(JSON.stringify(await view(a)))
       return page(JSON.stringify((await route(a, orca, remember)) ?? null))
     } catch (e) {
       return {

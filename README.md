@@ -19,6 +19,14 @@ On Linux, use `orca-ide` for the CLI name. Orca shows the requested access and t
 
 The [official Kubernetes JavaScript SDK](https://github.com/kubernetes-client/javascript) runs in Orca's separate worker. Discovery and resource operations use authenticated asynchronous requests. Logs stream over HTTP, and Pod terminals and port forwards use WebSockets. No Kubernetes command line runs in the panel or worker.
 
+## Sidebar and workspace
+
+In Orca Desktop, open a local workspace and click **Open Keel in workspace** in the sidebar header. Keel opens a reusable editor tab in the main area. **Return to Keel sidebar** moves the investigation back. If you hid the sidebar, open Keel there first. Close the editor tab normally to reveal the previous tab. Orca controls the pane widths and tab switch. Keel animates its contents and honors reduced motion.
+
+The handoff carries the context, namespace, resource, tab, filter, navigation history and scroll positions in memory. The destination reconnects and loads fresh data. Sample history starts over. If you close the tab directly, **Resume in sidebar** loads the last saved selection. Remote-only workspaces and browser clients can use the sidebar.
+
+Orca requires `workspace:write` to open editor tabs. The first expansion creates `.keel/.gitignore` and `.keel/Keel.keelview` in the focused workspace. The marker holds a random ID only. Keel never writes cluster details or credentials there. You can remove those two files after closing the tab.
+
 ## Connect a cluster
 
 Use **Cluster tools → Kubeconfig**. Leave the path blank for the usual default, `~/.kube/config`. A host path can point to one file or a path list separated by colons on macOS and Linux or semicolons on Windows. Keel supplies the context and namespace per operation. It leaves your current context alone.
@@ -146,7 +154,7 @@ For example, an agent can call `keel_selection`, then `keel_telemetry_investigat
 
 ## Access and data
 
-Keel is a trusted worker running as your OS user. It asks Orca for plugin storage, workspace reads and agent launches. Kubernetes authorization is enforced by the cluster. The plugin can perform real writes, including applying manifests and removing resources. The worker keeps navigation settings in Orca's plugin storage and runs local processes for Helm, configured credential helpers and bot handoffs. Logs and sample history are held in memory. Keel has no hosted backend, user analytics or account. Optional monitoring systems store the data sent to them according to their own settings.
+Keel is a trusted worker running as your OS user. It asks Orca for plugin storage, workspace reads, workspace actions for the editor tab and agent launches. Kubernetes authorization is enforced by the cluster. The plugin can perform real writes, including applying manifests and removing resources. The worker keeps navigation settings in Orca's plugin storage and runs local processes for Helm, configured credential helpers and bot handoffs. Logs and sample history are held in memory. Keel has no hosted backend, user analytics or account. Optional monitoring systems store the data sent to them according to their own settings.
 
 Agent drafts exclude raw Secret evidence and kubeconfig file contents. An agent with MCP access can read Secrets directly if its kubeconfig permits that. Logs, diffs, other manifests and paths can still reveal private information. Check the final text before sending. The local bot CLI receives the prompt as an argument. Orca and the chosen provider may retain messages and automation history.
 

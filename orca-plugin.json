@@ -43,6 +43,16 @@
           "{ IFS= read -r node && IFS= read -r entry; } < \"$HOME/.config/keel/runtime\" || exit 1; ELECTRON_RUN_AS_NODE=1 exec \"$node\" \"$entry\""
         ]
       }
+    ],
+    "customEditors": [
+      {
+        "id": "workspace",
+        "title": "Keel",
+        "extensions": [
+          ".keelview"
+        ],
+        "entry": "panel.html"
+      }
     ]
   },
   "capabilities": [
@@ -54,6 +64,9 @@
     },
     {
       "kind": "agent:launch"
+    },
+    {
+      "kind": "workspace:write"
     }
   ],
   "icon": "assets/icon.png",

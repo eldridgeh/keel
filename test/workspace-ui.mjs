@@ -1,0 +1,116 @@
+import assert from 'node:assert/strict'
+import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { chromium } from 'playwright-core'
+import { installFixture } from './fixtures.mjs'
+import activate, { deactivate } from '../main.mjs'
+
+const dir = await mkdtemp(join(tmpdir(), 'keel-tabs-'))
+const browser = await chromium.launch({
+  executablePath: process.env.CHROMIUM,
+  args: ['--disable-gpu'],
+})
+const frames = []
+let handler, editor
+const errors = []
+async function open(width, token) {
+  const p = await browser.newPage({ viewport: { width, height: 820 } })
+  p.setDefaultTimeout(5500)
+  p.on('pageerror', (e) => errors.push(e.message))
+  await p.exposeFunction('requestView', (a) => handler(a))
+  await p.addInitScript((token) => {
+    window.events = {}
+    Object.defineProperty(window, 'orca', {
+      set(value) {
+        const request = value.plugin.request
+        value.plugin.request = (key, a) =>
+          a.op.startsWith('view.') ? window.requestView(a) : request(key, a)
+        value.plugin.on = (event, fn) => {
+          window.events[event] = fn
+          return { dispose() {} }
+        }
+        if (token)
+          value.document = {
+            get: async () => ({ content: { kind: 'text', text: token } }),
+          }
+        Object.defineProperty(window, 'orca', { value })
+      },
+      configurable: true,
+    })
+  }, token)
+  await p.addInitScript(installFixture)
+  frames.push(p)
+  await p.goto(new URL('../panel.html', import.meta.url).href)
+  return p
+}
+activate({
+  panels: {
+    handle(_, fn) {
+      handler = fn
+    },
+    post(event, data) {
+      for (const p of frames)
+        if (!p.isClosed())
+          p.evaluate(({ event, data }) => window.events[event]?.(data), {
+            event,
+            data,
+          }).catch(() => {})
+    },
+  },
+  host: {
+    async call(op, args) {
+      if (op === 'workspace.readContext') return { workspaceId: 'project' }
+      if (op === 'workspace.list')
+        return { workspaces: [{ id: 'project', hostId: 'local', path: dir }] }
+      assert.equal(op, 'editor.open')
+      assert.equal(args.path, '.keel/Keel.keelview')
+      if (!editor || editor.isClosed())
+        editor = await open(1220, await readFile(join(dir, args.path), 'utf8'))
+      return { opened: true }
+    },
+  },
+})
+try {
+  const side = await open(350)
+  await side.locator('h1').filter({ hasText: 'checkout-api' }).waitFor()
+  for (const width of [220, 320, 380, 530, 690, 800, 990, 1220]) {
+    await side.setViewportSize({ width, height: 820 })
+    assert(
+      await side
+        .locator('.bar')
+        .evaluate((el) => el.scrollWidth <= el.clientWidth),
+      'overflow ' + width,
+    )
+  }
+  await side.getByLabel('Filter resources').fill('check')
+  await side.setViewportSize({ width: 350, height: 820 })
+  const expand = side.getByLabel('Open Keel in workspace')
+  await expand.click()
+  await side.locator('.keelRest').waitFor()
+  await editor.locator('.ov-detail').first().waitFor()
+  assert.equal(
+    await editor.getByLabel('Filter resources').inputValue(),
+    'check',
+  )
+  await editor
+    .getByRole('button', { name: 'Events', exact: true })
+    .first()
+    .click()
+  await editor.locator('.ki-event').first().waitFor()
+  await editor.getByLabel('Return to Keel sidebar').click()
+  await side.locator('.ki-event').first().waitFor()
+  await expand.click()
+  await editor.locator('.ki-event').first().waitFor()
+  await side.getByText('Resume in sidebar').click()
+  await side.getByText(/Use Return to Keel/).waitFor()
+  await editor.close()
+  await side.getByText('Resume in sidebar').click()
+  await expand.waitFor()
+  assert.deepEqual(errors, [])
+  console.log('Sidebar, editor reuse, return and closed-tab recovery passed')
+} finally {
+  deactivate()
+  await browser.close()
+  await rm(dir, { recursive: true, force: true })
+}
