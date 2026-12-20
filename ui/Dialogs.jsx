@@ -1,0 +1,725 @@
+import React, { useEffect, useLayoutEffect, useRef, useState } from 'react'
+import {
+  ArrowLeft,
+  Check,
+  ChevronRight,
+  X,
+  Search,
+  Send,
+  Boxes,
+  Copy,
+  FolderOpen,
+  Network,
+} from 'lucide-react'
+import { handoff, basics, health } from './model.js'
+
+import Ops from './Ops.jsx'
+import { Edit, revisionDiff } from './Inspector.jsx'
+
+export function Icon({ label, icon: Icon, styleName = '', ...args }) {
+  return (
+    <button
+      className={'bare icon ' + styleName}
+      aria-label={label}
+      title={label}
+      {...args}
+    >
+      <Icon size={17} />
+    </button>
+  )
+}
+function Sheet({ close, title, children, back, busy }) {
+  const ref = useRef()
+  useLayoutEffect(() => {
+    const d = ref.current
+    d.showModal()
+    d.querySelector('[data-focus]')?.focus()
+    return () => d.close()
+  }, [])
+  return (
+    <dialog
+      className="sheet"
+      ref={ref}
+      onCancel={(e) => {
+        e.preventDefault()
+        if (!busy) (back || close)()
+      }}
+      aria-labelledby="sheetTitle"
+    >
+      <div className="row sheetHead">
+        {back && (
+          <Icon
+            icon={ArrowLeft}
+            label="Go back"
+            disabled={busy}
+            onClick={back}
+          />
+        )}
+        <h2 id="sheetTitle" className="grow">
+          {title}
+        </h2>
+        <Icon icon={X} label="Close" disabled={busy} onClick={close} />
+      </div>
+      <div className="sheetBody">{children}</div>
+    </dialog>
+  )
+}
+
+function Agents({ call, scope, obj, pods, evidence, submit, busy, notify }) {
+  const [prompt, setPrompt] = useState(null)
+  const [question, setQuestion] = useState(
+    health(obj)[0] === 'red'
+      ? 'Why is this workload unhealthy? What changed, and what would you do next?'
+      : 'Summarize the current state and investigate any problems.',
+  )
+  const [options, setOptions] = useState(null),
+    [dest, setDest] = useState(''),
+    [agent, setAgent] = useState('codex')
+  const [include, setInclude] = useState([]),
+    [reading, collect] = useState(false)
+  const area = useRef()
+  const pod = pods.find((p) => health(p)[0] === 'red') || pods[0]
+  const sensitive = obj.kind === 'Secret'
+  const choices = sensitive
+    ? []
+    : [
+        'Events',
+        ...(pod ? ['Logs'] : []),
+        ...(obj.kind === 'Deployment' ? ['Revision diff'] : []),
+      ]
+  useEffect(() => {
+    let live = true
+    call({ op: 'targets' })
+      .then((x) => {
+        if (live) {
+          setOptions(x)
+          setDest(
+            x.bots.length
+              ? 'b' + x.bots[0].id
+              : x.workspaces.length
+                ? 'w' + x.workspaces[0].id
+                : '',
+          )
+        }
+      })
+      .catch((e) => {
+        if (live) notify(e, true)
+      })
+    return () => {
+      live = false
+    }
+  }, [call, notify])
+  async function copy() {
+    area.current.focus()
+    area.current.select()
+    try {
+      await navigator.clipboard.writeText(prompt)
+    } catch {
+      if (!document.execCommand('copy'))
+        return notify('Use the copy shortcut on the selected prompt.', true)
+    }
+    notify('Prompt copied')
+  }
+  async function preview() {
+    collect(true)
+    try {
+      const pieces = await Promise.all(
+        include.map(async (option) => {
+          let text
+          if (option === 'Logs') {
+            const name = pod.metadata.name,
+              container = pod.spec.containers[0].name
+            const logs = await call({
+              op: 'logs',
+              kind: 'pods',
+              name,
+              namespace: pod.metadata.namespace,
+              container,
+              tail: 20,
+              timestamps: true,
+            })
+            text =
+              name +
+              ' / ' +
+              container +
+              '\n' +
+              (logs.trimEnd().slice(-2400) || 'No recent output')
+          } else if (option === 'Events') {
+            const ids = new Set([obj, ...pods].map((x) => x.metadata.uid))
+            const events = await call({
+              op: 'events',
+              uid: pods.length ? '' : obj.metadata.uid,
+              name: '',
+            })
+            text =
+              events
+                .filter((e) => ids.has(e.involvedObject?.uid))
+                .slice(0, 8)
+                .map((e) =>
+                  [e.involvedObject.name, e.reason, e.message].join(' · '),
+                )
+                .join('\n')
+                .slice(0, 2200) || 'No matching events'
+          } else {
+            const versions = await call({
+              op: 'revisions',
+              uid: obj.metadata.uid,
+            })
+            text =
+              revisionDiff(versions).slice(0, 3200) ||
+              'No template changes available'
+          }
+          return option + '\n' + text
+        }),
+      )
+      setPrompt(
+        handoff(
+          obj,
+          scope,
+          [evidence, ...pieces].filter(Boolean).join('\n\n'),
+          question,
+        ),
+      )
+    } catch (e) {
+      notify(e, true)
+    } finally {
+      collect(false)
+    }
+  }
+  const review = prompt !== null
+  return (
+    <div className="stack handoff">
+      <div className="row destination">
+        <label className="stack grow">
+          Send to
+          <select
+            aria-label="Send to"
+            value={dest}
+            onChange={(e) => setDest(e.target.value)}
+          >
+            {!dest && (
+              <option value="">
+                {options ? 'No targets available' : 'Loading Orca…'}
+              </option>
+            )}
+            {!!options?.bots.length && (
+              <optgroup label="Orca bots">
+                {options.bots.map((x) => (
+                  <option key={x.id} value={'b' + x.id}>
+                    {x.name}
+                  </option>
+                ))}
+              </optgroup>
+            )}
+            {!!options?.workspaces.length && (
+              <optgroup label="Workspaces">
+                {options.workspaces.map((x) => (
+                  <option key={x.id} value={'w' + x.id}>
+                    {x.name}
+                  </option>
+                ))}
+              </optgroup>
+            )}
+          </select>
+        </label>
+        {dest.startsWith('w') && (
+          <label className="stack">
+            Agent
+            <select value={agent} onChange={(e) => setAgent(e.target.value)}>
+              <option value="codex">Codex</option>
+              <option value="claude">Claude</option>
+              <option value="gemini">Gemini</option>
+            </select>
+          </label>
+        )}
+      </div>
+      {review ? (
+        <label className="stack">
+          Review message
+          <textarea
+            ref={area}
+            value={prompt}
+            onChange={(e) => setPrompt(e.target.value)}
+            spellCheck="false"
+            rows="13"
+          />
+        </label>
+      ) : (
+        <>
+          <div className="summary">
+            <small>
+              {scope.context} / {scope.namespace || 'Cluster'}
+            </small>
+            <strong>
+              {obj.kind} / {scope.name}
+            </strong>
+            <small>
+              {sensitive
+                ? 'Secret contents are excluded.'
+                : evidence
+                  ? 'Selected evidence included.'
+                  : 'Resource identity and status included.'}
+            </small>
+          </div>
+          <label className="stack">
+            Question
+            <textarea
+              aria-label="Question"
+              rows="3"
+              value={question}
+              onChange={(e) => setQuestion(e.target.value)}
+            />
+          </label>
+          {!!choices.length && (
+            <div className="row choices">
+              {choices.map((label) => (
+                <label key={label}>
+                  <input
+                    type="checkbox"
+                    checked={include.includes(label)}
+                    disabled={reading}
+                    onChange={(e) =>
+                      setInclude((a) =>
+                        e.target.checked
+                          ? [...a, label]
+                          : a.filter((v) => v !== label),
+                      )
+                    }
+                  />
+                  {label}
+                </label>
+              ))}
+            </div>
+          )}
+        </>
+      )}
+      <small>
+        {dest.startsWith('b')
+          ? 'A one-time run replies in bot chat.'
+          : 'A new workspace terminal starts the agent.'}{' '}
+        Review sensitive data before sending. MCP uses the agent host’s
+        kubeconfig.
+      </small>
+      <div className="row">
+        {(options?.botError || options?.workspaceError) && (
+          <button
+            onClick={() =>
+              notify(options.botError || options.workspaceError, true)
+            }
+          >
+            Target details
+          </button>
+        )}
+        {review && (
+          <button onClick={() => setPrompt(null)} disabled={busy}>
+            <ArrowLeft size={15} />
+            Back
+          </button>
+        )}
+        <span className="grow" />
+        {review ? (
+          <>
+            <button onClick={copy}>
+              <Copy size={15} />
+              Copy
+            </button>
+            <button
+              className="primary"
+              disabled={!dest || !prompt.trim() || busy}
+              onClick={() =>
+                submit(() =>
+                  call({
+                    op: 'send',
+                    prompt,
+                    ...(dest.startsWith('b')
+                      ? { botId: dest.slice(1) }
+                      : { workspaceId: dest.slice(1), agent }),
+                  }),
+                )
+              }
+            >
+              <Send size={15} />
+              {busy ? 'Sending…' : 'Send'}
+            </button>
+          </>
+        ) : (
+          <button
+            className="primary"
+            disabled={reading || !question.trim()}
+            onClick={preview}
+          >
+            {reading ? 'Reading…' : 'Preview handoff'}
+            <ChevronRight size={15} />
+          </button>
+        )}
+      </div>
+    </div>
+  )
+}
+function Kinds({ resources, choose, active }) {
+  const [filter, query] = useState('')
+  const list = resources.filter((x) =>
+    (x.kind + ' ' + x.resource)
+      .toLowerCase()
+      .includes(filter.trim().toLowerCase()),
+  )
+  return (
+    <div className="stack">
+      <label className="find row">
+        <Search size={16} />
+        <input
+          placeholder="Find a kind or API group"
+          data-focus=""
+          value={filter}
+          onChange={(e) => query(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' && list[0]) {
+              e.preventDefault()
+              choose(list[0])
+            }
+          }}
+        />
+      </label>
+      <div className="kindlist">
+        {list.map((x) => (
+          <button key={x.resource} className="item" onClick={() => choose(x)}>
+            <Boxes size={16} />
+            <span className="grow">
+              {x.kind}
+              <small>{x.resource}</small>
+            </span>
+            {x.resource === active ? (
+              <Check size={17} />
+            ) : !x.namespaced ? (
+              <small>Cluster</small>
+            ) : null}
+          </button>
+        ))}
+        {!list.length && <p>No matching kinds</p>}
+      </div>
+    </div>
+  )
+}
+const headings = {
+  config: 'Kubeconfig',
+  kinds: 'Resource kinds',
+  agents: 'Ask an agent',
+  exec: 'Pod terminal',
+  forward: 'Port forwards',
+  helm: 'Helm',
+  actions: 'Resource actions',
+  scale: 'Scale replicas',
+  delete: 'Delete resource',
+  restart: 'Restart rollout',
+  runJob: 'Run job now',
+  namespace: 'Namespace',
+  tools: 'Cluster tools',
+  pod: 'Choose a pod',
+}
+export default function Dialogs(props) {
+  const {
+    modal,
+    close,
+    show,
+    call,
+    notify,
+    scope,
+    obj,
+    pods,
+    refresh,
+    connect,
+    resources,
+    choose,
+    setNamespace,
+  } = props
+  const { mode, evidence, pod } = modal
+  const [busy, setBusy] = useState(false)
+  const [paste, setPaste] = useState(false),
+    [source, setSource] = useState('')
+  const [path, setPath] = useState(scope.config || '')
+  const [ns, changeNs] = useState(scope.namespace || '')
+  const [replicas, scale] = useState(obj?.spec?.replicas ?? 1)
+  const [jobName, job] = useState(
+    (scope.name || 'job').slice(0, 45) + '-' + Date.now().toString(36),
+  )
+  const kind = obj?.kind
+  const target = pod || obj
+  const toolbar = mode === 'helm' || mode === 'create'
+  const opScope = toolbar
+    ? { ...scope, namespace: props.namespace, name: '' }
+    : pod
+      ? {
+          ...scope,
+          name: pod.metadata.name,
+          kind: 'pods',
+          namespace: pod.metadata.namespace,
+        }
+      : scope
+  const scopedCall = React.useCallback(
+    (a) => call({ ...opScope, ...a }),
+    [call, pod, props.namespace],
+  )
+  async function submit(action, reload = false) {
+    if (busy) return
+    setBusy(true)
+    try {
+      const result = await action()
+      close()
+      if (result) notify(result)
+      if (reload) refresh()
+    } catch (e) {
+      notify(e, true)
+    } finally {
+      setBusy(false)
+    }
+  }
+  if (mode === 'create')
+    return (
+      <Edit
+        call={scopedCall}
+        notify={notify}
+        scope={{ ...opScope, name: 'New manifest' }}
+        refresh={refresh}
+        initial=""
+        close={close}
+      />
+    )
+  const menu = (items) => (
+    <div className="stack options">
+      {items.filter(Boolean).map(([id, label]) => (
+        <button
+          key={id}
+          className={'item ' + (id === 'delete' ? 'danger' : '')}
+          onClick={() => show({ mode: id, from: mode })}
+        >
+          <span className="grow">{label || headings[id]}</span>
+          <ChevronRight size={15} />
+        </button>
+      ))}
+    </div>
+  )
+  return (
+    <Sheet
+      title={headings[mode]}
+      close={close}
+      busy={busy}
+      back={modal.from ? () => show({ mode: modal.from }) : null}
+    >
+      {mode === 'config' ? (
+        <form
+          className="stack"
+          onSubmit={(e) => {
+            e.preventDefault()
+            submit(() => connect(path.trim(), {}, paste ? source : undefined))
+          }}
+        >
+          <div className="row">
+            <button
+              type="button"
+              aria-pressed={!paste}
+              onClick={() => setPaste(false)}
+            >
+              Host path
+            </button>
+            <button
+              type="button"
+              aria-pressed={paste}
+              onClick={() => setPaste(true)}
+            >
+              Import a copy
+            </button>
+          </div>
+          <div className="stack source">
+            {paste ? (
+              <>
+                <label className="stack">
+                  Kubeconfig YAML
+                  <textarea
+                    data-focus=""
+                    value={source}
+                    onChange={(e) => setSource(e.target.value)}
+                    spellCheck="false"
+                    autoComplete="off"
+                    rows="6"
+                    required
+                    placeholder="apiVersion: v1"
+                  />
+                </label>
+                <small>
+                  Saves a copy in ~/.kube/keel on this Orca host until you
+                  remove the file. Use embedded certificates or absolute paths.
+                  Keel leaves your default config untouched.
+                </small>
+              </>
+            ) : (
+              <>
+                <label className="stack">
+                  File path on the Orca host
+                  <input
+                    data-focus=""
+                    placeholder="~/.kube/config"
+                    value={path}
+                    onChange={(e) => setPath(e.target.value)}
+                  />
+                </label>
+                <small>
+                  Leave blank for kubectl’s default. Separate paths with a colon
+                  on macOS and Linux, or a semicolon on Windows. Credential
+                  helpers run on this host.
+                </small>
+              </>
+            )}
+          </div>
+          <small>
+            Use trusted configs only. A kubeconfig can run commands as your
+            user.
+          </small>
+          <div className="row">
+            <span className="grow" />
+            <button className="primary" disabled={busy}>
+              <FolderOpen size={16} />
+              {busy ? 'Reading…' : paste ? 'Save and connect' : 'Load contexts'}
+            </button>
+          </div>
+        </form>
+      ) : mode === 'namespace' ? (
+        <form
+          className="stack"
+          onSubmit={(e) => {
+            e.preventDefault()
+            setNamespace(ns.trim())
+            close()
+          }}
+        >
+          <label className="stack">
+            Namespace name
+            <input
+              data-focus=""
+              value={ns}
+              onChange={(e) => changeNs(e.target.value)}
+              placeholder="All namespaces"
+            />
+          </label>
+          <button className="primary">Select namespace</button>
+        </form>
+      ) : mode === 'kinds' ? (
+        <Kinds
+          resources={resources.length ? resources : basics}
+          choose={choose}
+          active={scope.kind}
+        />
+      ) : mode === 'agents' ? (
+        <Agents
+          {...{ call, scope, obj, pods, evidence, submit, busy, notify }}
+        />
+      ) : mode === 'tools' ? (
+        menu([
+          ['config'],
+          scope.context && ['create', 'Apply a manifest'],
+          scope.context && ['helm'],
+          ['forward'],
+        ])
+      ) : mode === 'actions' ? (
+        menu([
+          ['agents'],
+          [
+            'Deployment',
+            'ReplicaSet',
+            'StatefulSet',
+            'ReplicationController',
+          ].includes(kind) && ['scale'],
+          ['Deployment', 'StatefulSet', 'DaemonSet'].includes(kind) && [
+            'restart',
+          ],
+          kind === 'CronJob' && ['runJob'],
+          pods.length > 0 && [
+            kind === 'Pod' ? 'exec' : 'pod',
+            'Open pod terminal',
+          ],
+          ['Deployment', 'Service', 'Pod'].includes(kind) && ['forward'],
+          ['create', 'Apply a manifest'],
+          ['delete'],
+        ])
+      ) : mode === 'pod' ? (
+        <div className="kindlist">
+          {pods.map((p) => (
+            <button
+              className="item"
+              key={p.metadata.uid}
+              onClick={() => show({ mode: 'exec', pod: p, from: 'pod' })}
+            >
+              <Network size={16} />
+              {p.metadata.name}
+            </button>
+          ))}
+        </div>
+      ) : ['helm', 'forward', 'exec'].includes(mode) ? (
+        <Ops
+          mode={mode}
+          obj={
+            mode === 'forward' &&
+            (!['Service', 'Deployment', 'Pod'].includes(kind) ||
+              modal.from === 'tools')
+              ? null
+              : target
+          }
+          scope={opScope}
+          call={scopedCall}
+          close={close}
+          notify={notify}
+          refresh={refresh}
+        />
+      ) : (
+        <form
+          className="stack"
+          onSubmit={(e) => {
+            e.preventDefault()
+            submit(() => call({ op: mode, replicas, jobName }), true)
+          }}
+        >
+          <div className="summary">
+            <small>
+              {scope.context} / {scope.namespace || 'Cluster'}
+            </small>
+            {kind} / {scope.name}
+          </div>
+          {mode === 'scale' && (
+            <label className="stack">
+              Desired replicas
+              <input
+                type="number"
+                min="0"
+                data-focus=""
+                required
+                value={replicas}
+                onChange={(e) => scale(e.target.value)}
+              />
+            </label>
+          )}
+          {mode === 'runJob' && (
+            <label className="stack">
+              Job name
+              <input
+                required
+                value={jobName}
+                onChange={(e) => job(e.target.value)}
+              />
+            </label>
+          )}
+          {mode === 'delete' && (
+            <p>Delete this {kind} and its dependent resources?</p>
+          )}
+          <div className="row">
+            <span className="grow" />
+            <button
+              className={mode === 'delete' ? 'destructive' : 'primary'}
+              disabled={busy}
+            >
+              {busy ? 'Working…' : headings[mode]}
+            </button>
+          </div>
+        </form>
+      )}
+    </Sheet>
+  )
+}

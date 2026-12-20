@@ -1,0 +1,827 @@
+import React, {
+  useState,
+  useRef,
+  useEffect,
+  useLayoutEffect,
+  useCallback,
+  useMemo,
+} from 'react'
+import { createRoot } from 'react-dom/client'
+import {
+  ArrowLeft,
+  Boxes,
+  Check,
+  ChevronDown,
+  CircleAlert,
+  Ellipsis,
+  FolderKey,
+  Layers,
+  Menu,
+  Moon,
+  PanelLeft,
+  Plus,
+  RefreshCw,
+  Search,
+  Settings2,
+  Sparkles,
+  Sun,
+  X,
+  Clock,
+  Pause,
+  Server,
+  Box,
+} from 'lucide-react'
+import './theme.css'
+import Overview from './Overview.jsx'
+import Inspector from './Inspector.jsx'
+import Dialogs, { Icon } from './Dialogs.jsx'
+import { run } from './bridge.js'
+import { basics, health, identity, related } from './model.js'
+
+const initial = {
+  config: '',
+  context: '',
+  namespace: '',
+  kind: 'deployments.apps',
+  name: '',
+  ns: '',
+  tab: 'Overview',
+  pod: '',
+  filter: '',
+  attention: false,
+  podView: null,
+}
+const empty = { pods: [], services: [] }
+const uid = (s) => JSON.stringify([s.config, s.context, s.kind, s.namespace])
+const nameOf = (o) => o.metadata.name
+const errorText = (e) => String(e?.message || e)
+const darkDefault = () =>
+  document.documentElement.classList.contains('light') ? 'light' : 'dark'
+function Mark() {
+  return (
+    <svg viewBox="0 0 28 30" width="27" height="29" aria-hidden="true">
+      <path fill="#80c5ff" d="M2 21 16 1v20z" />
+      <path fill="#5081f6" d="M18 8v13h9z" />
+      <path fill="#7ea5ff" d="M1 23h26l-6 5H6z" />
+    </svg>
+  )
+}
+function Toast({ item, clear }) {
+  const el = useRef()
+  useLayoutEffect(() => {
+    const n = el.current
+    n.showPopover?.()
+    return () => n.hidePopover?.()
+  }, [])
+  useEffect(() => {
+    const timer = setTimeout(clear, item.error ? 14000 : 3800)
+    return () => clearTimeout(timer)
+  }, [])
+  return (
+    <div
+      ref={el}
+      role={item.error ? 'alert' : 'status'}
+      popover="manual"
+      className={'row toast ' + (item.error ? 'red' : 'green')}
+    >
+      {item.error ? <CircleAlert size={18} /> : <Check size={17} />}
+      <span className="grow">{item.text}</span>
+      <Icon icon={X} label="Dismiss" onClick={clear} />
+    </div>
+  )
+}
+function App() {
+  const [nav, setNav] = useState(initial),
+    [contexts, setContexts] = useState([]),
+    [resources, setResources] = useState(basics),
+    [namespaces, setNamespaces] = useState([])
+  const [theme, setTheme] = useState(darkDefault),
+    [connected, setConnected] = useState(false),
+    [starting, start] = useState(true)
+  const [modal, show] = useState(null),
+    [toast, setToast] = useState(null),
+    [drawer, toggle] = useState(false),
+    [hidden, collapse] = useState(false)
+  const [list, setList] = useState({ key: '', items: [] }),
+    [version, reload] = useState(0),
+    [links, link] = useState(empty),
+    [busy, loading] = useState(false),
+    [auto, watch] = useState(false)
+  const podState = useRef(null),
+    history = useRef([]),
+    area = useRef(),
+    side = useRef(),
+    search = useRef(),
+    restore = useRef(),
+    saving = useRef(Promise.resolve())
+  const refresh = useCallback(() => reload((v) => v + 1), [])
+  const notify = useCallback(
+    (msg, error = false) =>
+      setToast({ text: errorText(msg), error, id: performance.now() }),
+    [],
+  )
+  const close = useCallback(() => show(null), [])
+  const { config, context, kind, namespace, attention, filter, tab } = nav
+  const type =
+    resources.find((x) => x.resource === kind) ||
+    basics.find((x) => x.resource === kind)
+  const key = uid(nav)
+  const items = key === list.key ? list.items : []
+  const filtered = useMemo(
+    () =>
+      items.filter(
+        (o) =>
+          (!attention || ['red', 'gold'].includes(health(o)[0])) &&
+          [o.metadata.name, o.metadata.namespace]
+            .join(' ')
+            .toLowerCase()
+            .includes(filter.toLowerCase()),
+      ),
+    [items, attention, filter],
+  )
+  const obj = nav.name
+    ? items.find(
+        (o) =>
+          nameOf(o) === nav.name &&
+          (!nav.ns || o.metadata.namespace === nav.ns),
+      )
+    : items[0]
+  const name = obj?.metadata.name || '',
+    ns = obj?.metadata.namespace || ''
+  const targetKey = key + ':' + (obj ? identity(obj) : '')
+  const scope = useMemo(
+    () => ({ config, context, kind, name, namespace: obj ? ns : namespace }),
+    [config, context, kind, name, ns, namespace, !!obj],
+  )
+  const call = useCallback((a) => run({ ...scope, ...a }), [scope])
+  const { pods, services } = links.key === targetKey ? links : empty
+  const [tone, reason] = obj ? health(obj) : ['mut', '']
+  const rev = obj?.metadata.annotations?.['deployment.kubernetes.io/revision']
+  const linked =
+    !!obj && (['Pod', 'Node'].includes(obj.kind) || !!obj.spec?.selector)
+  const linking = linked && links.key !== targetKey
+  const tabs = [
+    'Overview',
+    ...(linked || tab === 'Logs' ? ['Logs'] : []),
+    'Events',
+    'YAML',
+    ...(obj?.kind === 'Deployment' ? ['Revisions'] : []),
+    'Describe',
+  ]
+  const ask = useCallback(
+    (evidence) =>
+      show({
+        mode: 'agents',
+        evidence: typeof evidence === 'string' ? evidence.slice(0, 3600) : '',
+      }),
+    [],
+  )
+  const tools = (mode) => () => show({ mode })
+  useLayoutEffect(() => {
+    document.body.dataset.theme = theme
+  }, [theme])
+  useEffect(() => {
+    const sub = globalThis.orca?.on?.('theme', (x) => setTheme(x.colorScheme))
+    return () => sub?.dispose()
+  }, [])
+  const connect = useCallback(
+    async (path, saved = {}, text) => {
+      const result = text
+        ? await run({ op: 'importConfig', text })
+        : await run({ op: 'contexts', config: path })
+      if (text) path = result.config
+      if (!result.contexts?.length)
+        throw Error(
+          'No contexts found. Choose a kubeconfig with at least one context.',
+        )
+      const chosen =
+        result.contexts.find((x) => x.name === saved.context) ||
+        result.contexts.find((x) => x.name === result.current) ||
+        result.contexts[0]
+      setContexts(result.contexts)
+      history.current = []
+      setNav({
+        ...initial,
+        ...(chosen.name === saved.context ? saved : {}),
+        config: path,
+        context: chosen.name,
+        namespace:
+          chosen.name === saved.context
+            ? (saved.namespace ?? chosen.namespace)
+            : chosen.namespace,
+      })
+      setConnected(true)
+      setToast(null)
+      refresh()
+      if (text) return 'Imported to ' + path
+    },
+    [refresh],
+  )
+  useEffect(() => {
+    async function init() {
+      try {
+        const s = await run({ op: 'settings' })
+        if (s.theme) setTheme(s.theme)
+        setNav((n) => ({ ...n, config: s.config || '' }))
+        await connect(s.config || '', s)
+      } catch (e) {
+        notify(e, true)
+      } finally {
+        start(false)
+      }
+    }
+    init()
+  }, [connect, notify])
+  useEffect(() => {
+    if (!connected) return
+    let alive = true
+    setNamespaces([])
+    setResources(basics)
+    for (const op of ['namespaces', 'resources']) {
+      run({ op, config, context })
+        .then((rows) => {
+          if (!alive) return
+          if (op === 'namespaces') setNamespaces(rows.sort())
+          else {
+            const map = new Map(
+              [...basics, ...rows].map((x) => [x.resource, x]),
+            )
+            setResources([...map.values()])
+          }
+        })
+        .catch((e) => {
+          if (alive) notify(e, true)
+        })
+    }
+    return () => {
+      alive = false
+    }
+  }, [connected, config, context])
+  useEffect(() => {
+    if (!connected) return
+    let active = true
+    loading(true)
+    run({
+      op: 'list',
+      config,
+      context,
+      kind,
+      namespace: type?.namespaced === false ? '' : namespace,
+    })
+      .then((rows) => {
+        if (!active) return
+        const items = rows.map((o) =>
+          o.kind ? o : { ...o, kind: type?.kind || kind },
+        )
+        setList({ key, items, time: new Date() })
+        if (items.length)
+          setNav((current) =>
+            current.name || uid(current) !== key
+              ? current
+              : {
+                  ...current,
+                  name: items[0].metadata.name,
+                  ns: items[0].metadata.namespace || '',
+                },
+          )
+      })
+      .catch((e) => {
+        if (!active) return
+        setList((last) => ({
+          ...(last.key === key ? last : { key, items: [] }),
+          error: true,
+        }))
+        notify(e, true)
+      })
+      .finally(() => {
+        if (active) loading(false)
+      })
+    return () => {
+      active = false
+    }
+  }, [key, version, connected, type?.namespaced, notify])
+  useEffect(() => {
+    if (!obj) return
+    let live = true
+    related(obj, call)
+      .then((result) => {
+        if (live) link({ ...result, key: targetKey })
+      })
+      .catch((e) => {
+        if (live) {
+          link({ ...empty, key: targetKey })
+          notify(e, true)
+        }
+      })
+    return () => {
+      live = false
+    }
+  }, [targetKey, obj, call, notify])
+  useEffect(() => {
+    if (!auto || modal || busy || !connected) return
+    const timer = setInterval(() => {
+      if (!document.hidden && !document.querySelector('dialog[open]')) refresh()
+    }, 15000)
+    return () => clearInterval(timer)
+  }, [auto, busy, modal, connected, refresh])
+  useEffect(() => {
+    if (!connected || list.key !== key || list.error) return
+    const save = () =>
+      run({
+        op: 'save',
+        config,
+        context,
+        namespace,
+        kind,
+        name,
+        ns,
+        theme,
+      }).catch((e) => notify(e, true))
+    saving.current = saving.current.then(save)
+  }, [list.key, key, name, ns, theme, connected, list.error])
+  function travel(changes, remember = true) {
+    if (remember) {
+      history.current.push({
+        nav: { ...nav, name, ns, podView: podState.current },
+        top: area.current?.scrollTop || 0,
+        side: side.current?.scrollTop || 0,
+      })
+      if (history.current.length > 50) history.current.shift()
+    }
+    podState.current = null
+    setNav((n) => ({
+      ...n,
+      podView: null,
+      tab: 'Overview',
+      pod: '',
+      ...changes,
+    }))
+    toggle(false)
+  }
+  function back() {
+    const last = history.current.pop()
+    if (!last) return
+    restore.current = last
+    podState.current = last.nav.podView
+    setNav(last.nav)
+    toggle(false)
+  }
+  useLayoutEffect(() => {
+    if (!area.current || key !== list.key) return
+    if (restore.current && obj && tab === 'Overview' && links.key !== targetKey)
+      return
+    area.current.scrollTop = restore.current?.top || 0
+    if (restore.current) {
+      side.current.scrollTop = restore.current.side
+      restore.current = null
+    }
+  }, [targetKey, tab, list.key, links.key])
+  const go = (tab, pod = '') => travel({ name, ns, tab, pod })
+  const openResource = (o) => {
+    const row = resources.find((r) => r.kind === o.kind)
+    if (!row) return notify('This resource kind is unavailable.', true)
+    travel({
+      namespace: o.metadata.namespace || namespace,
+      kind: row.resource,
+      name: nameOf(o),
+      ns: o.metadata.namespace || '',
+      filter: '',
+      attention: false,
+    })
+  }
+  const choose = (x) => {
+    reset({ kind: x.resource })
+    close()
+    if (matchMedia('(max-width:760px)').matches) toggle(true)
+  }
+  const reset = (change) =>
+    travel({ name: '', ns: '', filter: '', attention: false, ...change })
+  const setNamespace = (namespace) => reset({ namespace })
+  useEffect(() => {
+    function keydown(e) {
+      if (document.querySelector('dialog[open]')) return
+      if (e.key === 'Escape') toggle(false)
+      if (e.key === 'ArrowLeft' && e.altKey) {
+        e.preventDefault()
+        back()
+      }
+      if (
+        (e.key === '/' &&
+          !['TEXTAREA', 'INPUT', 'SELECT'].includes(e.target.tagName)) ||
+        ((e.metaKey || e.ctrlKey) && e.key === 'k')
+      ) {
+        e.preventDefault()
+        collapse(false)
+        toggle(true)
+        requestAnimationFrame(() => search.current?.focus())
+      }
+    }
+    window.addEventListener('keydown', keydown)
+    return () => window.removeEventListener('keydown', keydown)
+  }, [])
+  const shared = {
+    obj,
+    scope,
+    pods,
+    services,
+    call,
+    notify,
+    go,
+    openResource,
+    ask,
+    refresh,
+  }
+  const attentionCount = items.filter((o) =>
+    ['red', 'gold'].includes(health(o)[0]),
+  ).length
+  const ready = key === list.key
+  const pending = !ready || busy
+  return (
+    <div className="frame">
+      <header className="row bar">
+        <div className="row brand">
+          <Mark />
+          <span>Keel</span>
+        </div>
+        {connected && (
+          <>
+            <select
+              className="context"
+              value={context}
+              onChange={(e) => {
+                const c = contexts.find((c) => c.name === e.target.value)
+                reset({ context: c.name, namespace: c.namespace })
+              }}
+              title={context}
+              aria-label="Cluster context"
+            >
+              {contexts.map((c) => (
+                <option key={c.name}>{c.name}</option>
+              ))}
+            </select>
+            <select
+              className="namespace"
+              value={namespace}
+              onChange={(e) =>
+                e.target.value === ':other'
+                  ? show({ mode: 'namespace' })
+                  : setNamespace(e.target.value)
+              }
+              title={namespace || 'All namespaces'}
+              aria-label="Namespace"
+            >
+              <option value="">All namespaces</option>
+              {[...new Set([namespace, ...namespaces])]
+                .filter(Boolean)
+                .map((n) => (
+                  <option key={n}>{n}</option>
+                ))}
+              <option value=":other">Enter name…</option>
+            </select>
+          </>
+        )}
+        <div className="grow" />
+        <Icon
+          label="Kubeconfig"
+          icon={FolderKey}
+          styleName="wide"
+          onClick={tools('config')}
+        />
+        {connected && (
+          <>
+            <button className="bare wide" onClick={tools('helm')}>
+              <Layers size={16} />
+              Helm
+            </button>
+            <Icon
+              icon={Plus}
+              label="Apply a manifest"
+              styleName="wide"
+              onClick={tools('create')}
+            />
+          </>
+        )}
+        <Icon
+          icon={theme === 'light' ? Moon : Sun}
+          label="Change theme"
+          styleName="normal"
+          onClick={() => setTheme(theme === 'light' ? 'dark' : 'light')}
+        />
+        <Icon icon={Settings2} label="Cluster tools" onClick={tools('tools')} />
+      </header>
+      {connected ? (
+        <div
+          className={
+            'layout ' + (drawer ? 'open ' : '') + (hidden ? 'hidden' : '')
+          }
+        >
+          <aside>
+            <div className="row">
+              <h2 className="grow">Resources</h2>
+              <Icon
+                icon={PanelLeft}
+                label="Collapse resources"
+                styleName="desktop"
+                onClick={() => collapse(true)}
+              />
+              <Icon
+                icon={X}
+                label="Close resources"
+                styleName="mobile"
+                onClick={() => toggle(false)}
+              />
+            </div>
+            <button
+              className="kind row"
+              onClick={tools('kinds')}
+              title={kind}
+              aria-label="Select resource kind"
+            >
+              <Boxes size={17} />
+              <span className="grow">{kind.split('.')[0]}</span>
+              <ChevronDown size={15} />
+            </button>
+            <label className="find row">
+              <Search size={16} />
+              <input
+                ref={search}
+                aria-label="Filter resources"
+                placeholder="Find a resource…"
+                value={filter}
+                onChange={(e) => setNav({ ...nav, filter: e.target.value })}
+              />
+              {filter ? (
+                <Icon
+                  label="Clear search"
+                  icon={X}
+                  onClick={() => setNav({ ...nav, filter: '' })}
+                />
+              ) : (
+                <kbd>/</kbd>
+              )}
+            </label>
+            <div>
+              <button
+                className={'item ' + (!attention ? 'chosen' : '')}
+                onClick={() => setNav({ ...nav, attention: false })}
+              >
+                <Box size={16} />
+                <span className="grow">All resources</span>
+                <small>{items.length}</small>
+              </button>
+              <button
+                className={'item ' + (attention ? 'chosen' : '')}
+                onClick={() => setNav({ ...nav, attention: true })}
+              >
+                <CircleAlert
+                  size={16}
+                  className={attentionCount ? 'red' : ''}
+                />
+                <span className="grow">Needs attention</span>
+                <small>{attentionCount}</small>
+              </button>
+            </div>
+            <div className="row cap">
+              <span className="grow">{type?.kind || kind}</span>
+              <span>Status</span>
+            </div>
+            <div className="list grow" ref={side}>
+              {filtered.map((o) => {
+                const [c, r] = health(o)
+                return (
+                  <button
+                    key={identity(o)}
+                    aria-current={obj === o ? 'true' : undefined}
+                    title={nameOf(o)}
+                    className={'item entry ' + (obj === o ? 'current' : '')}
+                    onClick={() =>
+                      travel({
+                        name: nameOf(o),
+                        ns: o.metadata.namespace || '',
+                      })
+                    }
+                  >
+                    <i className={'dot ' + c} />
+                    <span className="grow">
+                      {nameOf(o)}
+                      {!namespace && <small>{o.metadata.namespace}</small>}
+                    </span>
+                    <small className={c}>{r.replace(' ready', '')}</small>
+                  </button>
+                )
+              })}
+              {!filtered.length && (
+                <div className="empty">
+                  {pending
+                    ? 'Reading resources…'
+                    : list.error
+                      ? 'List unavailable'
+                      : 'No matches'}
+                </div>
+              )}
+            </div>
+          </aside>
+          <main>
+            <div className="row title">
+              <Icon
+                label="Browse resources"
+                icon={Menu}
+                styleName={hidden ? '' : 'mobile'}
+                onClick={() => {
+                  toggle(matchMedia('(max-width:760px)').matches)
+                  collapse(false)
+                }}
+              />
+              <Icon
+                label="Back"
+                disabled={!history.current.length}
+                icon={ArrowLeft}
+                onClick={back}
+              />
+              <div className="grow">
+                <div className="crumb">
+                  {obj?.kind || type?.kind || kind} <span>/</span>{' '}
+                  {ns ||
+                    (!type?.namespaced
+                      ? 'Cluster'
+                      : namespace || 'All namespaces')}
+                </div>
+                <h1 title={name}>
+                  {name ||
+                    (pending
+                      ? 'Loading…'
+                      : list.error
+                        ? 'Unable to load'
+                        : nav.name
+                          ? 'Selection unavailable'
+                          : 'No resources')}
+                </h1>
+                <div className="row status">
+                  {reason && (
+                    <span className={tone}>
+                      <i className="dot" /> {reason}
+                    </span>
+                  )}
+                  {rev && <span>Revision {rev}</span>}
+                  {list.error && ready && <span className="gold">Stale</span>}
+                </div>
+              </div>
+              {obj && (
+                <>
+                  <button
+                    className="primary ask"
+                    aria-label="Ask an agent"
+                    onClick={() => ask()}
+                  >
+                    <Sparkles size={17} />
+                    <span>Ask agent</span>
+                  </button>
+                  <Icon
+                    icon={Ellipsis}
+                    label="Resource actions"
+                    onClick={tools('actions')}
+                  />
+                </>
+              )}
+            </div>
+            <nav aria-label="Resource views">
+              {tabs.map((x) => (
+                <button
+                  disabled={
+                    !obj ||
+                    (x === 'Logs' && !pods.length && obj?.kind !== 'Pod')
+                  }
+                  key={x}
+                  aria-current={tab === x ? 'page' : undefined}
+                  className={tab === x ? 'on' : ''}
+                  onClick={() => {
+                    if (tab !== x) go(x)
+                  }}
+                >
+                  {x}
+                </button>
+              ))}
+            </nav>
+            <div ref={area} className="content">
+              {obj && linking && tab === 'Overview' ? (
+                <div
+                  className="skeleton"
+                  aria-label="Reading related resources"
+                />
+              ) : obj ? (
+                <div className="fade" key={targetKey + tab}>
+                  {tab === 'Overview' ? (
+                    <Overview
+                      {...shared}
+                      podView={nav.podView}
+                      onPodView={(value) => {
+                        podState.current = value
+                      }}
+                    />
+                  ) : (
+                    <Inspector {...shared} tab={tab} initialPod={nav.pod} />
+                  )}
+                </div>
+              ) : (
+                <div className="empty">
+                  {pending ? (
+                    'Reading cluster…'
+                  ) : list.error ? (
+                    <button onClick={refresh}>Retry</button>
+                  ) : nav.name ? (
+                    <>
+                      <span>{nav.name} is no longer in this list.</span>
+                      <button onClick={() => reset({})}>
+                        Return to resources
+                      </button>
+                    </>
+                  ) : (
+                    <button onClick={tools('create')}>
+                      <Plus size={15} />
+                      Apply a manifest
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
+          </main>
+        </div>
+      ) : (
+        <section className="landing">
+          <Server size={36} />
+          <h1>{starting ? 'Reading contexts…' : 'Connect to Kubernetes'}</h1>
+          {!starting && (
+            <>
+              <p>Choose a kubeconfig on the host running Orca.</p>
+              <button className="primary" onClick={tools('config')}>
+                <FolderKey size={16} />
+                Choose kubeconfig
+              </button>
+            </>
+          )}
+        </section>
+      )}
+      <footer className="row">
+        <i
+          className={
+            'dot ' + (connected && ready && !list.error ? 'green' : 'gold')
+          }
+        />
+        <span>
+          {connected
+            ? busy
+              ? 'Refreshing'
+              : list.error
+                ? 'Refresh failed'
+                : list.time
+                  ? 'Updated ' + list.time.toLocaleTimeString()
+                  : 'Connecting'
+            : 'Keel for Kubernetes'}
+        </span>
+        <div className="grow" />
+        {connected && (
+          <>
+            <button className="bare" onClick={tools('forward')}>
+              Port forwards
+            </button>
+            <button
+              className="bare"
+              aria-label="Auto refresh"
+              aria-pressed={auto}
+              onClick={() => watch(!auto)}
+            >
+              {auto ? <Pause size={14} /> : <Clock size={14} />}{' '}
+              {auto ? 'Every 15s' : 'Manual'}
+            </button>
+            <Icon
+              icon={RefreshCw}
+              label="Refresh"
+              disabled={busy}
+              onClick={refresh}
+            />
+          </>
+        )}
+      </footer>
+      {modal && (
+        <Dialogs
+          key={modal.mode}
+          {...{
+            ...shared,
+            modal,
+            show,
+            close,
+            connect,
+            resources,
+            choose,
+            setNamespace,
+            namespace,
+          }}
+        />
+      )}
+      {toast && (
+        <Toast item={toast} key={toast.id} clear={() => setToast(null)} />
+      )}
+    </div>
+  )
+}
+createRoot(document.getElementById('root')).render(<App />)

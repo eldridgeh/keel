@@ -1,0 +1,86 @@
+{
+  "manifestVersion": 2,
+  "execution": "trusted-worker",
+  "id": "keel",
+  "name": "Keel for Kubernetes",
+  "version": "1.0.0",
+  "author": {
+    "name": "eldridgeh",
+    "url": "https://github.com/eldridgeh"
+  },
+  "description": "Follow a rollout from Service to Pod, inspect failures, operate Kubernetes and Helm, and bring the same evidence to an Orca agent.",
+  "license": "Apache-2.0",
+  "repository": "https://github.com/eldridgeh/keel",
+  "engines": {
+    "orca": ">=1.4.315"
+  },
+  "pluginApi": 1,
+  "main": "main.mjs",
+  "contributes": {
+    "panels": [
+      {
+        "id": "keel",
+        "title": "Keel",
+        "icon": "blocks",
+        "entry": "panel.html",
+        "whenHidden": "keep"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "cluster",
+        "text": "Keel",
+        "icon": "blocks",
+        "tooltip": "Keel for Kubernetes"
+      }
+    ],
+    "mcpServers": [
+      {
+        "name": "keel-kubernetes",
+        "command": "npx",
+        "args": ["-y", "kubernetes-mcp-server@0.2.0"]
+      }
+    ]
+  },
+  "capabilities": [
+    {
+      "kind": "storage:own"
+    },
+    {
+      "kind": "workspace:read"
+    },
+    {
+      "kind": "terminal:send"
+    },
+    {
+      "kind": "agent:launch"
+    }
+  ],
+  "icon": "assets/icon.png",
+  "cover": {
+    "path": "assets/cover.png",
+    "alt": "Keel links a Service to a Deployment with an out-of-memory pod, its sampled metrics and recent logs."
+  },
+  "screenshots": [
+    {
+      "path": "assets/service.png",
+      "alt": "Service ports and the readiness of individual endpoints in a dialog.",
+      "caption": "Follow traffic to the pod that is serving it."
+    },
+    {
+      "path": "assets/logs.png",
+      "alt": "Combined container logs with timestamps, severity and pod names.",
+      "caption": "Search the log stream and open a structured entry."
+    },
+    {
+      "path": "assets/revisions.png",
+      "alt": "Two Deployment revisions differ in their memory limit.",
+      "caption": "Compare the actual pod templates before rolling back."
+    },
+    {
+      "path": "assets/handoff.png",
+      "alt": "An editable question with events, logs and a revision diff selected for an Orca bot.",
+      "caption": "Choose the evidence and review the message before sending."
+    }
+  ]
+}
