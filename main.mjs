@@ -9,10 +9,11 @@ import { ops, cleanup } from './src/ops.mjs'
 import { targets, send } from './src/agents.mjs'
 
 const key = 'navigation'
+const savedByHost = new WeakMap()
 async function route(a, orca, remember, signal) {
   switch (a.op) {
     case 'contexts':
-      return openConfig(a.config, a.binding)
+      return { ...(await openConfig(a.config, a.binding)), batchReviews: true }
     case 'importConfig':
     case 'settings':
     case 'stopWatch':
@@ -45,34 +46,67 @@ async function route(a, orca, remember, signal) {
 async function dispatch(a, orca, remember) {
   switch (a.op) {
     case 'importConfig':
-      return importConfig(a.text)
+      return { ...(await importConfig(a.text)), batchReviews: true }
     case 'settings':
       return (await orca.host.call('storage.get', { key }))?.value ?? {}
+    case 'access.batch': {
+      if (!Array.isArray(a.checks) || a.checks.length > 6)
+        throw Error('Invalid permission batch.')
+      return Promise.all(
+        a.checks.map(async ({ verb, kind, namespace, name, subresource }) => {
+          try {
+            const status = await feature({
+              op: 'access.check',
+              binding: a.binding,
+              config: a.config,
+              context: a.context,
+              verb,
+              kind,
+              namespace,
+              name,
+              subresource,
+            })
+            return { status }
+          } catch (error) {
+            if (error.code === 'KEEL_CONFIG_CHANGED') throw error
+            return { failure: error.message || 'Permission review failed.' }
+          }
+        }),
+      )
+    }
     case 'save': {
       if (remember) await remember(a)
       const { config, context, namespace, kind, name, ns, theme, uid } = a
-      await orca.host.call('storage.set', {
-        key,
-        value: {
-          config,
-          context,
-          namespace,
-          kind,
-          name,
-          ns,
-          theme,
-          uid,
-          binding: a.binding,
-        },
-      })
-      await orca.host
-        .call('statusBar.update', {
-          id: 'cluster',
-          text: 'Keel',
-          tooltip:
-            'Keel · ' + context + ' / ' + (namespace || 'All namespaces'),
-        })
-        .catch(() => {})
+      const state = savedByHost.get(orca) || {}
+      savedByHost.set(orca, state)
+      const value = {
+        config,
+        context,
+        namespace,
+        kind,
+        name,
+        ns,
+        theme,
+        uid,
+        binding: a.binding,
+      }
+      const serialized = JSON.stringify(value)
+      if (state.navigation !== serialized) {
+        await orca.host.call('storage.set', { key, value })
+        state.navigation = serialized
+      }
+      const tooltip =
+        'Keel · ' + context + ' / ' + (namespace || 'All namespaces')
+      if (state.tooltip !== tooltip) {
+        try {
+          await orca.host.call('statusBar.update', {
+            id: 'cluster',
+            text: 'Keel',
+            tooltip,
+          })
+          state.tooltip = tooltip
+        } catch {}
+      }
       return true
     }
     case 'targets':

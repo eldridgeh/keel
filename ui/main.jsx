@@ -48,7 +48,7 @@ import {
   checking,
 } from './Permissions.jsx'
 import { permissionStore } from './permissionStore.js'
-import { run } from './bridge.js'
+import { run, reviewBatch } from './bridge.js'
 import { basics, health, identity, related, servicesFor } from './model.js'
 
 const initial = {
@@ -145,7 +145,8 @@ function App({ selection, move }) {
     side = useRef(),
     search = useRef(),
     restore = useRef(),
-    saving = useRef(Promise.resolve())
+    saving = useRef(Promise.resolve()),
+    lastSave = useRef(null)
   const refresh = useCallback(() => reload((v) => v + 1), [])
   const notify = useCallback(
     (msg, error = false) =>
@@ -172,19 +173,27 @@ function App({ selection, move }) {
     resources.find((x) => x.resource === kind) ||
     basics.find((x) => x.resource === kind)
   const [helmDriver, setDriver] = useState('secret')
+  const [batchReviews, setBatchReviews] = useState(false)
   const [reviewVersion, recheck] = useState(0)
   const review = () => {
     recheck((v) => v + 1)
     refresh()
   }
-  const access = useMemo(
-    () =>
-      permissionStore((a) => {
-        if (expired || !connected) throw Error('Reconnect kubeconfig')
-        return run({ binding, config, context, ...a })
-      }),
-    [binding, config, context, expired, connected, reviewVersion],
-  )
+  const access = useMemo(() => {
+    const check = (a) => {
+      if (expired || !connected) throw Error('Reconnect kubeconfig')
+      return run({ binding, config, context, ...a })
+    }
+    return permissionStore(batchReviews ? reviewBatch(check) : check)
+  }, [
+    binding,
+    config,
+    context,
+    expired,
+    connected,
+    reviewVersion,
+    batchReviews,
+  ])
   const listScope = type?.namespaced === false ? '' : namespace
   const [listBlocked, watchBlocked, namespaceBlocked] = usePermissions(
     connected && !expired
@@ -252,7 +261,13 @@ function App({ selection, move }) {
     }),
     [binding, config, context, kind, name, ns, namespace, !!obj],
   )
-  const call = useCallback((a) => run({ ...scope, ...a }), [scope])
+  const call = useCallback(
+    async (a) => {
+      if (a.op === 'send') await saving.current
+      return run({ ...scope, ...a })
+    },
+    [scope],
+  )
   const [podBlock, serviceBlock, feedBlock] = usePermissions(
     obj
       ? [
@@ -270,12 +285,31 @@ function App({ selection, move }) {
       : [],
     access,
   )
-  const { pods, services } = links.key === targetKey ? links : empty
+  // A status update doesn't change a selector. Keep the live Pod feed in
+  // place and refresh the snapshot on a new LIST, selector, scope or grant.
+  const relationKey = JSON.stringify([
+    obj?.kind,
+    obj?.spec?.selector,
+    obj?.kind === 'Pod' ? obj.metadata.labels : null,
+  ])
+  const currentObject = useRef(obj)
+  currentObject.current = obj
+  const { pods, services } = useMemo(() => {
+    if (links.key !== targetKey || links.relationKey !== relationKey)
+      return empty
+    if (obj?.kind === 'Pod')
+      return {
+        pods: [obj],
+        services: servicesFor([obj], links.candidates || []),
+      }
+    return links
+  }, [links, targetKey, relationKey, obj])
   const [tone, reason] = obj ? health(obj) : ['mut', '']
   const rev = obj?.metadata.annotations?.['deployment.kubernetes.io/revision']
   const linked =
     !!obj && (['Pod', 'Node'].includes(obj.kind) || !!obj.spec?.selector)
-  const linking = linked && links.key !== targetKey
+  const linking =
+    linked && (links.key !== targetKey || links.relationKey !== relationKey)
   const tabs = [
     'Overview',
     ...(linked || tab === 'Logs' ? ['Logs'] : []),
@@ -349,6 +383,7 @@ function App({ selection, move }) {
         result.contexts.find((x) => x.name === result.current) ||
         result.contexts[0]
       expire(false)
+      setBatchReviews(!!result.batchReviews)
       setDriver(result.helmDriver || 'secret')
       recheck((v) => v + 1)
       setContexts(result.contexts)
@@ -460,6 +495,7 @@ function App({ selection, move }) {
     side.current?.scrollTo({ top: 0 })
   }, [filter, attention, key])
   useEffect(() => {
+    const obj = currentObject.current
     if (!obj || expired || podBlock === checking || serviceBlock === checking)
       return
     let live = true
@@ -469,18 +505,27 @@ function App({ selection, move }) {
         : call(a),
     )
       .then((result) => {
-        if (live) link({ ...result, key: targetKey })
+        if (live) link({ ...result, key: targetKey, relationKey })
       })
       .catch((e) => {
         if (live) {
-          link({ ...empty, key: targetKey })
+          link({ ...empty, key: targetKey, relationKey })
           notify(e, true)
         }
       })
     return () => {
       live = false
     }
-  }, [targetKey, obj, call, notify, podBlock, serviceBlock, expired])
+  }, [
+    targetKey,
+    relationKey,
+    list.state,
+    call,
+    notify,
+    podBlock,
+    serviceBlock,
+    expired,
+  ])
   useEffect(() => {
     const feed = links.feed
     if (
@@ -490,7 +535,8 @@ function App({ selection, move }) {
       modal ||
       feedBlock ||
       !feed ||
-      links.key !== targetKey
+      links.key !== targetKey ||
+      links.relationKey !== relationKey
     )
       return
     const state = { ...feed, args: { ...scope, ...feed.args } }
@@ -519,6 +565,7 @@ function App({ selection, move }) {
     visible,
     modal,
     links.feed,
+    relationKey,
     targetKey,
     scope,
     refresh,
@@ -546,7 +593,11 @@ function App({ selection, move }) {
         ns,
         theme,
       }).catch((e) => notify(e, true))
-    saving.current = saving.current.then(save)
+    // Keep at most the write in progress and the newest selection.
+    lastSave.current = save
+    saving.current = saving.current.then(() =>
+      lastSave.current === save ? save() : undefined,
+    )
   }, [
     expired,
     focusKey,

@@ -454,9 +454,10 @@ function Agents({
       <small>
         {dest.startsWith('b')
           ? 'A one-time run replies in bot chat.'
-          : 'A new workspace terminal starts the agent.'}{' '}
-        Review sensitive data before sending. Keel MCP can use any context in
-        the loaded kubeconfig, including contexts with more access.
+          : 'Orca starts a workspace terminal and reports prompt delivery.'}{' '}
+        Orca CLI arguments can be visible to local processes. Review sensitive
+        data before sending. Keel MCP can use any context in the loaded
+        kubeconfig, including contexts with more access.
       </small>
       <div className="row">
         {(options?.botError || options?.workspaceError) && (

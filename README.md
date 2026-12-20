@@ -121,7 +121,9 @@ Keel checks archive digests for the eight charts from [Kubernetes](https://kuber
 
 ## Agents and MCP
 
-**Ask agent** opens a draft. Choose a local bot or a workspace agent. Add events, recent logs or a revision diff where available. Actions on individual views can include that view's excerpt. **Preview handoff** gathers the requested evidence into an editable message. A Pod-specific handoff uses the selected Pod UID, container and previous-log setting. Workspace drafts show the remaining space against Orca’s 4,096-character limit. Copy the message or choose **Send**. A bot receives a one-time automation scheduled about 30 seconds ahead with results in chat. Keel looks for Orca's own bot command in the application and on the host. A workspace handoff starts an agent configured on that workspace's host through Orca's launch API.
+**Ask agent** opens a draft. Choose a local bot or a workspace agent. Add events, recent logs or a revision diff where available. Actions on individual views can include that view's excerpt. **Preview handoff** gathers the requested evidence into an editable message. A Pod-specific handoff uses the selected Pod UID, container and previous-log setting. Workspace drafts show the remaining space against Orca’s 4,096-character limit. Copy the message or choose **Send**. A bot receives a one-time automation scheduled about 30 seconds ahead with results in chat. Keel looks for Orca's own bot command in the application and on the host.
+
+For workspace agents, Keel uses Orca's local CLI to wait for confirmation that the terminal received the prompt. This receipt does not tell you whether the agent read it. If Keel cannot find the CLI, it uses Orca's plugin launch API once. That API can return a terminal ID before delivery finishes, so Keel reports delivery as unconfirmed. A failed or uncertain handoff keeps the draft open. Keel never automatically resends it.
 
 ![Agent handoff with selectable evidence](assets/handoff.png)
 
@@ -156,11 +158,13 @@ For example, an agent can call `keel_selection`, then `keel_telemetry_investigat
 
 Keel is a trusted worker running as your OS user. It asks Orca for plugin storage, workspace reads, workspace actions for the editor tab and agent launches. Kubernetes authorization is enforced by the cluster. The plugin can perform real writes, including applying manifests and removing resources. The worker keeps navigation settings in Orca's plugin storage and runs local processes for Helm, configured credential helpers and bot handoffs. Logs and sample history are held in memory. Keel has no hosted backend, user analytics or account. Optional monitoring systems store the data sent to them according to their own settings.
 
-Agent drafts exclude raw Secret evidence and kubeconfig file contents. An agent with MCP access can read Secrets directly if its kubeconfig permits that. Logs, diffs, other manifests and paths can still reveal private information. Check the final text before sending. The local bot CLI receives the prompt as an argument. Orca and the chosen provider may retain messages and automation history.
+Agent drafts exclude raw Secret evidence and kubeconfig file contents. An agent with MCP access can read Secrets directly if its kubeconfig permits that. Logs, diffs, other manifests and paths can still reveal private information. Check the final text before sending. For both bots and workspace agents, the local CLI receives the prompt as an argument. It may be visible to other processes with access to the local process list during the call. Orca and the chosen provider may retain messages and automation history.
 
 ## Troubleshooting a slow panel
 
 Run `orca plugin logs eldridgeh.keel` on macOS or `orca-ide plugin logs eldridgeh.keel` on Linux for recent worker messages. Keel reports the operation name, elapsed threshold and number of active panel requests when a request takes over 10 seconds (25 seconds for a watch). These warnings are limited to one per 30 seconds and omit request arguments and response bodies. A warning means an operation is still pending, which can be normal for Helm or other long operations.
+
+Each open panel limits ordinary transfers to six at a time and allows two concurrent watch reads separately. Agent handoffs bypass both queues. Keel batches permission requests while checking each action individually. Deployment status updates with an unchanged selector reuse the current Pod watch and related lists.
 
 Hiding a retained panel pauses resource watches, recurring Events and log reads, overview samples, permission refreshes and setup status polling. Returning resumes them. Active port forwards, shell sessions and submitted installation jobs can keep running. Closing a frame cancels pending watch reads when Orca signals cancellation.
 

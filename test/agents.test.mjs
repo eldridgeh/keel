@@ -71,9 +71,9 @@ test('workspace launch stays available without the CLI and requires a receipt', 
     agent: 'codex',
     workspaceId: workspace.id,
   }
-  assert.match(
-    await send({ ...input, config: '/private', context: 'cluster-one' }, orca),
-    /started/,
+  await assert.rejects(
+    send({ ...input, config: '/private', context: 'cluster-one' }, orca),
+    /unconfirmed/,
   )
   assert.deepEqual(calls[1], ['agent.launch', input])
   await assert.rejects(
@@ -136,7 +136,11 @@ test('lost CLI response never repeats a send or reveals prompt text', async (t) 
   )
 })
 
-test('workspace launch rejects oversized drafts before calling Orca', async () => {
+test('workspace launch rejects oversized drafts before calling Orca', async (t) => {
+  fakeCLI(t, {
+    outcome: { kind: 'terminal', handle: 'term' },
+    prompt: { outcome: 'handed-to-terminal' },
+  })
   const target = { workspaceId: 'w', agent: 'codex' }
   let calls = 0
   const host = {
@@ -150,5 +154,58 @@ test('workspace launch rejects oversized drafts before calling Orca', async () =
     /4,096/,
   )
   await send({ ...target, prompt: 'x'.repeat(4096) }, { host })
-  assert.equal(calls, 1)
+  assert.equal(calls, 0)
+  assert.equal(childProcess.execFile.mock.calls.length, 1)
 })
+
+for (const outcome of [
+  'handed-to-terminal',
+  'not-delivered',
+  'unconfirmed',
+  undefined,
+  'lost',
+]) {
+  test('workspace handoff receipt: ' + outcome, async (t) => {
+    const prompt = '--flag=private $HOME\nsecond line'
+    const host = { call: async () => assert.fail('no fallback launch') }
+    fakeCLI(
+      t,
+      outcome === 'lost'
+        ? Error(prompt)
+        : {
+            outcome: { kind: 'terminal', handle: 'term' },
+            prompt: { outcome },
+          },
+    )
+    const run = send(
+      { workspaceId: 'identity:abc', agent: 'codex', prompt },
+      { host },
+    )
+    if (outcome === 'handed-to-terminal')
+      assert.match(await run, /handed the prompt/)
+    else
+      await assert.rejects(
+        run,
+        (e) =>
+          !e.message.includes('private') &&
+          (outcome === 'not-delivered'
+            ? /could not deliver/
+            : /unconfirmed/
+          ).test(e.message),
+      )
+    assert.equal(childProcess.execFile.mock.calls.length, 1)
+    const [, args, opts] = childProcess.execFile.mock.calls[0].arguments
+    assert.equal(opts.shell, false)
+    assert.deepEqual(args, [
+      'agent',
+      'launch',
+      '--agent=codex',
+      '--surface',
+      'terminal',
+      '--worktree=identity:abc',
+      '--prompt=' + prompt,
+      '--environment=local',
+      '--json',
+    ])
+  })
+}

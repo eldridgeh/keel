@@ -216,18 +216,22 @@ export default function useResources({
 export function subscribe(state, update, reset, failed) {
   let alive = true,
     timer
+  const controller = new AbortController()
   const session =
     crypto.randomUUID?.() ||
     crypto.getRandomValues(new Uint32Array(4)).join('-')
   async function watch() {
     try {
       while (alive) {
-        const r = await run({
-          ...state.args,
-          op: 'watch',
-          session,
-          resourceVersion: state.rv,
-        })
+        const r = await run(
+          {
+            ...state.args,
+            op: 'watch',
+            session,
+            resourceVersion: state.rv,
+          },
+          controller.signal,
+        )
         if (!alive) return
         if (r.reset) {
           timer = setTimeout(reset, 500)
@@ -247,6 +251,7 @@ export function subscribe(state, update, reset, failed) {
   watch()
   return () => {
     alive = false
+    controller.abort()
     clearTimeout(timer)
     run({ op: 'stopWatch', session }).catch(() => {})
   }

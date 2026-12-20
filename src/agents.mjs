@@ -24,7 +24,10 @@ function cliPaths() {
   return paths
 }
 
+const uncertain =
+  'Delivery unconfirmed. Check the workspace terminal before sending again.'
 async function cli(args) {
+  const launch = args[0] === 'agent'
   for (const path of cliPaths()) {
     try {
       // Use this host even if the developer's shell targets a paired server.
@@ -35,7 +38,7 @@ async function cli(args) {
           {
             shell: false,
             windowsHide: true,
-            timeout: 18000,
+            timeout: launch ? 90000 : 18000,
             maxBuffer: 4194304,
           },
           (err, out) => (err ? reject(err) : resolve(out)),
@@ -49,12 +52,15 @@ async function cli(args) {
       // can contain the entire prompt, so keep those out of the panel.
       if (error.code === 'ENOENT') continue
       throw Error(
-        args[0] === 'bot'
-          ? 'Orca CLI could not load local bots. Check that Orca is running.'
-          : 'Delivery unconfirmed. Check Orca Automations before retrying.',
+        launch
+          ? uncertain
+          : args[0] === 'bot'
+            ? 'Orca CLI could not load local bots. Check that Orca is running.'
+            : 'Delivery unconfirmed. Check Orca Automations before retrying.',
       )
     }
   }
+  if (launch) return null
   throw Error(
     'Orca’s bot CLI is unavailable on this host. Workspace agents are still available.',
   )
@@ -136,12 +142,39 @@ export async function send({ prompt, botId, agent, workspaceId }, orca) {
     throw Error(
       'Workspace prompts are limited to 4,096 characters. Shorten the draft before sending.',
     )
-  const result = await orca.host.call('agent.launch', {
-    workspaceId,
-    agent,
-    prompt,
-  })
-  if (!result?.terminalId)
-    throw Error('Launch unconfirmed. Check the workspace before retrying.')
-  return 'Agent started in the selected workspace.'
+  // The plugin API publishes a terminal ID before delivery finishes. Orca's
+  // bundled CLI waits for the final prompt receipt on the same local host.
+  const selector = workspaceId.startsWith('identity:')
+    ? workspaceId
+    : 'id:' + workspaceId
+  const reply = await cli([
+    'agent',
+    'launch',
+    '--agent=' + agent,
+    '--surface',
+    'terminal',
+    '--worktree=' + selector,
+    '--prompt=' + prompt,
+  ])
+  if (reply === null) {
+    // Only ENOENT for every executable reaches here. Never launch a second
+    // terminal on timeout, an ambiguous receipt or a failed prompt.
+    try {
+      await orca.host.call('agent.launch', { workspaceId, agent, prompt })
+    } catch {}
+    throw Error(uncertain)
+  }
+  if (reply?.prompt?.outcome === 'not-delivered')
+    throw Error(
+      'Orca could not deliver the prompt. Copy this draft into the workspace terminal.',
+    )
+  if (
+    reply?.outcome?.kind !== 'terminal' ||
+    !nonempty(reply.outcome.handle) ||
+    reply.prompt?.outcome !== 'handed-to-terminal'
+  )
+    throw Error(uncertain)
+  return reply.warning
+    ? 'Prompt handed to the terminal. Orca reported a launch warning. Check the workspace.'
+    : 'Orca handed the prompt to the workspace terminal.'
 }
