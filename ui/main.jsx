@@ -6,6 +6,9 @@ import React, {
   useCallback,
   useMemo,
 } from 'react'
+import { createPortal } from 'react-dom'
+import Wave from './Wave.jsx'
+import useResources, { subscribe, merge } from './useResources.js'
 import { createRoot } from 'react-dom/client'
 import {
   ArrowLeft,
@@ -37,7 +40,7 @@ import Inspector from './Inspector.jsx'
 import Dialogs, { Icon } from './Dialogs.jsx'
 import { views, resourceViews } from './features.js'
 import { run } from './bridge.js'
-import { basics, health, identity, related } from './model.js'
+import { basics, health, identity, related, servicesFor } from './model.js'
 
 const initial = {
   config: '',
@@ -91,6 +94,26 @@ function Toast({ item, clear }) {
     </div>
   )
 }
+function Notice(props) {
+  const [host, attach] = useState(null)
+  useLayoutEffect(() => {
+    const sync = () =>
+      attach(
+        [...document.querySelectorAll('dialog[open]:not([inert])')].at(-1) ||
+          document.body,
+      )
+    sync()
+    const observer = new MutationObserver(sync)
+    observer.observe(document.body, {
+      subtree: true,
+      childList: true,
+      attributes: true,
+      attributeFilter: ['open', 'inert'],
+    })
+    return () => observer.disconnect()
+  }, [])
+  return host && createPortal(<Toast {...props} />, host)
+}
 function App() {
   const [nav, setNav] = useState(initial),
     [contexts, setContexts] = useState([]),
@@ -103,11 +126,9 @@ function App() {
     [toast, setToast] = useState(null),
     [drawer, toggle] = useState(false),
     [hidden, collapse] = useState(false)
-  const [list, setList] = useState({ key: '', items: [] }),
-    [version, reload] = useState(0),
+  const [version, reload] = useState(0),
     [links, link] = useState(empty),
-    [busy, loading] = useState(false),
-    [auto, watch] = useState(false)
+    [auto, watch] = useState(true)
   const podState = useRef(null),
     history = useRef([]),
     area = useRef(),
@@ -127,6 +148,20 @@ function App() {
     resources.find((x) => x.resource === kind) ||
     basics.find((x) => x.resource === kind)
   const key = uid(nav)
+  const { list, busy, more, loadMore, polling, visible } = useResources({
+    key,
+    connected,
+    config,
+    context,
+    kind,
+    type,
+    namespace,
+    version,
+    enabled: auto && !modal,
+    notify,
+    refresh,
+    restore,
+  })
   const items = key === list.key ? list.items : []
   const filtered = useMemo(
     () =>
@@ -169,13 +204,27 @@ function App() {
     ...(obj?.kind === 'Deployment' ? ['Revisions'] : []),
     'Describe',
   ]
+  const reports = useRef(new WeakMap())
+  const [, report] = React.useReducer((n) => n + 1, 0)
+  const pageSource = useMemo(() => ({}), [targetKey, tab])
+  const publishFor = useCallback((origin, value) => {
+    if (JSON.stringify(reports.current.get(origin)) === JSON.stringify(value))
+      return
+    reports.current.set(origin, value)
+    report()
+  }, [])
+  const publish = useCallback(
+    (value) => publishFor(pageSource, value),
+    [pageSource, publishFor],
+  )
   const ask = useCallback(
-    (evidence) =>
+    (evidence, detail) =>
       show({
+        focus: { ...reports.current.get(pageSource), ...detail },
         mode: 'agents',
         evidence: typeof evidence === 'string' ? evidence.slice(0, 3600) : '',
       }),
-    [],
+    [pageSource],
   )
   const tools = (mode) => () =>
     show({ mode, global: ['overview', 'monitoring'].includes(mode) })
@@ -183,6 +232,8 @@ function App() {
   for (let current = modal; current; current = current.parent)
     stack.unshift(current)
   const activePanel = stack.findLast((entry) => views[entry.mode])
+  const focus = modal?.focus || reports.current.get(activePanel || pageSource)
+  const focusKey = JSON.stringify(focus)
   const view = activePanel ? views[activePanel.mode][0] : tab
   const viewNamespace = ['overview', 'setup'].includes(activePanel?.mode)
     ? ''
@@ -276,49 +327,38 @@ function App() {
       alive = false
     }
   }, [connected, config, context])
+  const hasMore = list.key === key && !!list.cursor && !list.error
   useEffect(() => {
-    if (!connected) return
-    let active = true
-    loading(true)
-    run({
-      op: 'list',
-      config,
-      context,
-      kind,
-      namespace: type?.namespaced === false ? '' : namespace,
-    })
-      .then((rows) => {
-        if (!active) return
-        const items = rows.map((o) =>
-          o.kind ? o : { ...o, kind: type?.kind || kind },
-        )
-        setList({ key, items, time: new Date() })
-        if (items.length)
-          setNav((current) =>
-            current.name || uid(current) !== key
-              ? current
-              : {
-                  ...current,
-                  name: items[0].metadata.name,
-                  ns: items[0].metadata.namespace || '',
-                },
-          )
-      })
-      .catch((e) => {
-        if (!active) return
-        setList((last) => ({
-          ...(last.key === key ? last : { key, items: [] }),
-          error: true,
-        }))
-        notify(e, true)
-      })
-      .finally(() => {
-        if (active) loading(false)
-      })
-    return () => {
-      active = false
+    if (!hasMore || busy || more || modal) return
+    if ((nav.name && !obj) || !items.length) return loadMore()
+    if ((filter || attention) && filtered.length < 50) {
+      const timer = setTimeout(loadMore, 130)
+      return () => clearTimeout(timer)
     }
-  }, [key, version, connected, type?.namespaced, notify])
+  }, [
+    hasMore,
+    more,
+    busy,
+    modal,
+    nav.name,
+    obj,
+    items,
+    filter,
+    attention,
+    filtered.length,
+    loadMore,
+  ])
+  useEffect(() => {
+    if (!obj || nav.name) return
+    setNav((current) =>
+      current.name || uid(current) !== key
+        ? current
+        : { ...current, name: nameOf(obj), ns: obj.metadata.namespace || '' },
+    )
+  }, [obj, key, nav.name])
+  useLayoutEffect(() => {
+    side.current?.scrollTo({ top: 0 })
+  }, [filter, attention, key])
   useEffect(() => {
     if (!obj) return
     let live = true
@@ -337,17 +377,39 @@ function App() {
     }
   }, [targetKey, obj, call, notify])
   useEffect(() => {
-    if (!auto || modal || busy || !connected) return
-    const timer = setInterval(() => {
-      if (!document.hidden && !document.querySelector('dialog[open]')) refresh()
-    }, 15000)
-    return () => clearInterval(timer)
-  }, [auto, busy, modal, connected, refresh])
+    const feed = links.feed
+    if (!auto || !visible || modal || !feed || links.key !== targetKey) return
+    const state = { ...feed, args: { ...scope, ...feed.args } }
+    let timer
+    const stop = subscribe(
+      state,
+      (events) =>
+        link((old) => {
+          if (old.feed !== feed) return old
+          const pods = merge({ items: old.pods }, events).items
+          return { ...old, pods, services: servicesFor(pods, old.candidates) }
+        }),
+      refresh,
+      () => {
+        timer = setTimeout(refresh, 15000)
+      },
+    )
+    return () => {
+      feed.rv = state.rv
+      clearTimeout(timer)
+      stop()
+    }
+  }, [auto, visible, modal, links.feed, targetKey, scope, refresh])
+  const outstanding = key !== list.key || (!obj && hasMore)
+  const stale = key === list.key && !!list.error
   useEffect(() => {
-    if (!connected || list.key !== key || list.error) return
+    if (!connected) return
     const save = () =>
       run({
         op: 'save',
+        focus,
+        loading: outstanding,
+        stale,
         view,
         viewNamespace,
         uid: obj?.metadata.uid || '',
@@ -361,7 +423,9 @@ function App() {
       }).catch((e) => notify(e, true))
     saving.current = saving.current.then(save)
   }, [
-    list.key,
+    focusKey,
+    outstanding,
+    stale,
     key,
     name,
     ns,
@@ -376,6 +440,7 @@ function App() {
     if (remember) {
       history.current.push({
         modal: returnModal,
+        count: items.length,
         nav: { ...nav, name, ns, podView: podState.current },
         top: area.current?.scrollTop || 0,
         side: side.current?.scrollTop || 0,
@@ -386,6 +451,7 @@ function App() {
     setNav((n) => ({
       ...n,
       podView: null,
+      visit: {},
       tab: 'Overview',
       pod: '',
       ...changes,
@@ -401,7 +467,7 @@ function App() {
     toggle(false)
   }
   useLayoutEffect(() => {
-    if (!area.current || key !== list.key) return
+    if (!area.current || key !== list.key || outstanding) return
     if (restore.current && obj && tab === 'Overview' && links.key !== targetKey)
       return
     area.current.scrollTop = restore.current?.top || 0
@@ -410,7 +476,7 @@ function App() {
       if (restore.current.modal) show(restore.current.modal)
       restore.current = null
     }
-  }, [targetKey, tab, list.key, links.key])
+  }, [targetKey, tab, list.key, links.key, outstanding, nav.tab])
   const go = (tab, pod = '') => travel({ name, ns, tab, pod })
   const openResource = (value, resourceName, resourceNs) => {
     const o =
@@ -483,13 +549,16 @@ function App() {
     go,
     openResource,
     ask,
+    focus,
+    publish,
+    publishFor,
     refresh,
   }
   const attentionCount = items.filter((o) =>
     ['red', 'gold'].includes(health(o)[0]),
   ).length
   const ready = key === list.key
-  const pending = !ready || busy
+  const pending = outstanding || busy
   return (
     <div className="frame">
       <header className="row bar">
@@ -637,7 +706,10 @@ function App() {
               >
                 <Box size={16} />
                 <span className="grow">All resources</span>
-                <small>{items.length}</small>
+                <small>
+                  {items.length}
+                  {hasMore ? '+' : ''}
+                </small>
               </button>
               <button
                 className={'item ' + (attention ? 'chosen' : '')}
@@ -648,14 +720,29 @@ function App() {
                   className={attentionCount ? 'red' : ''}
                 />
                 <span className="grow">Needs attention</span>
-                <small>{attentionCount}</small>
+                <small>
+                  {attentionCount}
+                  {hasMore ? '+' : ''}
+                </small>
               </button>
             </div>
             <div className="row cap">
               <span className="grow">{type?.kind || kind}</span>
               <span>Status</span>
             </div>
-            <div className="list grow" ref={side}>
+            <div
+              className="list grow"
+              ref={side}
+              onScroll={(e) => {
+                const el = e.currentTarget
+                if (
+                  hasMore &&
+                  !busy &&
+                  el.scrollTop + el.clientHeight >= el.scrollHeight - 260
+                )
+                  loadMore()
+              }}
+            >
               {filtered.map((o) => {
                 const [c, r] = health(o)
                 return (
@@ -680,14 +767,27 @@ function App() {
                   </button>
                 )
               })}
-              {!filtered.length && (
-                <div className="empty">
-                  {pending
-                    ? 'Reading resources…'
-                    : list.error
-                      ? 'List unavailable'
-                      : 'No matches'}
-                </div>
+              {!filtered.length &&
+                (pending || hasMore ? (
+                  <Wave compact label="Reading resources" />
+                ) : (
+                  <div className="empty">
+                    {list.error ? 'List unavailable' : 'No matches'}
+                  </div>
+                ))}
+              {!!filtered.length && hasMore && (
+                <button
+                  className="item"
+                  disabled={busy || more}
+                  onClick={loadMore}
+                >
+                  {more ? 'Loading…' : 'Load more'}
+                </button>
+              )}
+              {list.error && ready && (
+                <button className="item" disabled={busy} onClick={refresh}>
+                  Retry list
+                </button>
               )}
             </div>
           </aside>
@@ -779,10 +879,7 @@ function App() {
             </nav>
             <div ref={area} className="content">
               {obj && linking && tab === 'Overview' ? (
-                <div
-                  className="skeleton"
-                  aria-label="Reading related resources"
-                />
+                <Wave label="Reading related resources" />
               ) : obj ? (
                 <div className="fade" key={targetKey + tab}>
                   {tab === 'Overview' ? (
@@ -794,13 +891,18 @@ function App() {
                       }}
                     />
                   ) : (
-                    <Inspector {...shared} tab={tab} initialPod={nav.pod} />
+                    <Inspector
+                      {...shared}
+                      visit={nav.visit}
+                      tab={tab}
+                      initialPod={nav.pod}
+                    />
                   )}
                 </div>
               ) : (
                 <div className="empty">
                   {pending ? (
-                    'Reading cluster…'
+                    <Wave label="Reading cluster" />
                   ) : list.error ? (
                     <button onClick={refresh}>Retry</button>
                   ) : nav.name ? (
@@ -866,7 +968,13 @@ function App() {
               onClick={() => watch(!auto)}
             >
               {auto ? <Pause size={14} /> : <Clock size={14} />}{' '}
-              {auto ? 'Every 15s' : 'Manual'}
+              {auto
+                ? modal
+                  ? 'Paused'
+                  : polling
+                    ? 'Every 15s'
+                    : 'Live'
+                : 'Manual'}
             </button>
             <Icon
               icon={RefreshCw}
@@ -897,7 +1005,7 @@ function App() {
         />
       ))}
       {toast && (
-        <Toast item={toast} key={toast.id} clear={() => setToast(null)} />
+        <Notice item={toast} key={toast.id} clear={() => setToast(null)} />
       )}
     </div>
   )

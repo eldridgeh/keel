@@ -60,6 +60,14 @@
   color: var(--blue);
   white-space: nowrap;
 }
+.kt .kt-target {
+  width: 104px;
+  color: var(--blue);
+  white-space: nowrap;
+}
+.kt .kt-target .kt-cut {
+  flex: 0 1 auto;
+}
 .kt-layer {
   padding: 0;
   width: min(660px, 94vw);
@@ -126,6 +134,9 @@
 }
 .kt-edit label {
   gap: 6px;
+}
+.kt-edit :is(input, select) {
+  width: 100%;
 }
 .kt-edit textarea {
   min-height: 95px;
@@ -232,6 +243,7 @@
   padding-top: 7px;
   color: var(--mut);
   font-size: 12px;
+  white-space: nowrap;
 }
 .kt-status button {
   min-height: 30px;
@@ -302,6 +314,13 @@
 }
 .kt .kt-row:last-child {
   border-bottom-color: transparent;
+}
+.kt button.kt-row:hover:not(:disabled) {
+  background: var(--hi);
+}
+.kt button.kt-row:focus-visible {
+  outline: 2px solid var(--blue);
+  outline-offset: -2px;
 }
 .kt button.kt-row:active:not(:disabled) {
   transform: scale(0.99);
@@ -518,6 +537,9 @@
   }
   .kt .kt-status button {
     padding-inline: 5px;
+  }
+  .kt .kt-status .kt-action {
+    white-space: nowrap;
   }
   .kt button.kt-event {
     flex-wrap: wrap;

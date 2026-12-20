@@ -135,3 +135,20 @@ test('lost CLI response never repeats a send or reveals prompt text', async (t) 
     1,
   )
 })
+
+test('workspace launch rejects oversized drafts before calling Orca', async () => {
+  const target = { workspaceId: 'w', agent: 'codex' }
+  let calls = 0
+  const host = {
+    call: async () => {
+      calls++
+      return { terminalId: 't' }
+    },
+  }
+  await assert.rejects(
+    send({ ...target, prompt: 'x'.repeat(4097) }, { host }),
+    /4,096/,
+  )
+  await send({ ...target, prompt: 'x'.repeat(4096) }, { host })
+  assert.equal(calls, 1)
+})

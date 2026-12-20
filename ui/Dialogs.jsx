@@ -102,7 +102,17 @@ function Sheet({
   )
 }
 
-function Agents({ call, scope, obj, pods, evidence, submit, busy, notify }) {
+function Agents({
+  call,
+  focus = {},
+  scope,
+  obj,
+  pods,
+  evidence,
+  submit,
+  busy,
+  notify,
+}) {
   const [prompt, setPrompt] = useState(null)
   const [question, setQuestion] = useState(
     health(obj)[0] === 'red'
@@ -115,7 +125,20 @@ function Agents({ call, scope, obj, pods, evidence, submit, busy, notify }) {
   const [include, setInclude] = useState([]),
     [reading, collect] = useState(false)
   const area = useRef()
-  const pod = pods.find((p) => health(p)[0] === 'red') || pods[0]
+  const pod = focus.pod
+    ? pods.find(
+        (p) =>
+          p.metadata.name === focus.pod &&
+          (!focus.namespace || p.metadata.namespace === focus.namespace) &&
+          (!focus.podUid || p.metadata.uid === focus.podUid),
+      )
+    : focus.tab === 'Logs'
+      ? null
+      : pods.find((p) => health(p)[0] === 'red') || pods[0]
+  const selectedContainer = focus.container || pod?.spec?.containers?.[0]?.name
+  const workspace = dest.startsWith('w')
+  const remaining = 4096 - (prompt?.length || 0)
+
   const sensitive = obj.kind === 'Secret'
   const choices =
     sensitive || obj.kind === 'Cluster'
@@ -166,13 +189,15 @@ function Agents({ call, scope, obj, pods, evidence, submit, busy, notify }) {
           let text
           if (option === 'Logs') {
             const name = pod.metadata.name,
-              container = pod.spec.containers[0].name
+              container = selectedContainer
             const logs = await call({
               op: 'logs',
               kind: 'pods',
               name,
               namespace: pod.metadata.namespace,
               container,
+              uid: pod.metadata.uid,
+              previous: !!focus.previous,
               tail: 20,
               timestamps: true,
             })
@@ -216,6 +241,7 @@ function Agents({ call, scope, obj, pods, evidence, submit, busy, notify }) {
           scope,
           [evidence, ...pieces].filter(Boolean).join('\n\n'),
           question,
+          focus,
         ),
       )
     } catch (e) {
@@ -273,8 +299,19 @@ function Agents({ call, scope, obj, pods, evidence, submit, busy, notify }) {
       </div>
       {review ? (
         <label className="stack">
-          Review message
+          <span className="row">
+            Review message
+            <span className="grow" />
+            {workspace && (
+              <small aria-live="polite" className={remaining < 0 ? 'red' : ''}>
+                {remaining < 0
+                  ? -remaining + ' over limit'
+                  : remaining + ' left'}
+              </small>
+            )}
+          </span>
           <textarea
+            aria-label="Review message"
             ref={area}
             value={prompt}
             onChange={(e) => setPrompt(e.target.value)}
@@ -292,11 +329,19 @@ function Agents({ call, scope, obj, pods, evidence, submit, busy, notify }) {
               {obj.kind} / {scope.name}
             </strong>
             <small>
-              {sensitive
-                ? 'Secret contents are excluded.'
-                : evidence
-                  ? 'Selected evidence included.'
-                  : 'Resource identity and status included.'}
+              {pod && !sensitive
+                ? [
+                    pod.metadata.name,
+                    selectedContainer,
+                    focus.previous ? 'previous' : '',
+                  ]
+                    .filter(Boolean)
+                    .join(' / ')
+                : sensitive
+                  ? 'Secret contents are excluded.'
+                  : evidence
+                    ? 'Selected evidence included.'
+                    : 'Resource identity and status included.'}
             </small>
           </div>
           <label className="stack">
@@ -363,7 +408,9 @@ function Agents({ call, scope, obj, pods, evidence, submit, busy, notify }) {
             </button>
             <button
               className="primary"
-              disabled={!dest || !prompt.trim() || busy}
+              disabled={
+                !dest || !prompt.trim() || busy || (workspace && remaining < 0)
+              }
               onClick={() =>
                 submit(() =>
                   call({
@@ -472,6 +519,10 @@ export default function Dialogs(props) {
   } = props
   const { mode, evidence, pod } = modal
   const Feature = panels[mode]
+  const publish = React.useCallback(
+    (value) => props.publishFor(modal, value),
+    [props.publishFor, modal],
+  )
   const back = modal.parent
     ? () => show(modal.parent)
     : modal.from
@@ -592,6 +643,7 @@ export default function Dialogs(props) {
         <Feature
           {...props}
           setBusy={setBusy}
+          publish={publish}
           mode={mode}
           scope={featureScope}
           obj={globalMode ? undefined : obj}
@@ -600,6 +652,7 @@ export default function Dialogs(props) {
           go={(id) => push(id)}
           ask={(evidence) =>
             push('agents', {
+              focus: props.focus,
               evidence:
                 typeof evidence === 'string' ? evidence.slice(0, 3600) : '',
               global: globalMode,
@@ -711,6 +764,7 @@ export default function Dialogs(props) {
         />
       ) : mode === 'agents' ? (
         <Agents
+          focus={props.focus}
           {...{ call, scope, obj, pods, evidence, submit, busy, notify }}
           {...(modal.global
             ? {
@@ -719,7 +773,7 @@ export default function Dialogs(props) {
                   ...scope,
                   kind: '',
                   name: '',
-                  namespace: props.namespace,
+                  namespace: props.focus?.namespace ?? props.namespace,
                 },
                 pods: [],
               }
@@ -801,7 +855,11 @@ export default function Dialogs(props) {
           className="stack"
           onSubmit={(e) => {
             e.preventDefault()
-            submit(() => call({ op: mode, replicas, jobName }), true)
+            submit(
+              () =>
+                call({ op: mode, replicas, jobName, uid: obj?.metadata.uid }),
+              true,
+            )
           }}
         >
           <div className="summary">

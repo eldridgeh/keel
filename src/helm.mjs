@@ -8,6 +8,7 @@ import { homedir, tmpdir } from 'node:os'
 import { delimiter, isAbsolute, join, resolve } from 'node:path'
 import { promisify } from 'node:util'
 import { gunzip, inflateRaw } from 'node:zlib'
+import { checkBinding } from './client.mjs'
 
 const version = 'v3.22.2'
 // First digest from https://github.com/helm/helm/releases/tag/v3.22.2
@@ -225,6 +226,7 @@ async function invoke(a, args, stdin = '') {
   const env = kubeEnv(a.config)
   const signal = life.signal
   const program = await executable(signal)
+  await checkBinding(a.config)
   signal.throwIfAborted()
   return new Promise((resolve, reject) => {
     const cmd = execFile(
@@ -320,6 +322,35 @@ export async function helm(a) {
   }
 }
 
+// Inspect release records before changing monitoring, including failed and
+// pending revisions that may not have produced a Service or any workloads.
+export async function monitorReleases(a) {
+  const releases = []
+  const limit = 256
+  for (;;) {
+    const page = JSON.parse(
+      await invoke(a, [
+        'list',
+        '--kube-context',
+        text(a.context, 'context'),
+        '--all-namespaces',
+        '--all',
+        '--max',
+        String(limit),
+        '--offset',
+        String(releases.length),
+        '-o',
+        'json',
+      ]),
+    )
+    if (!Array.isArray(page)) throw Error('Unable to list Helm releases.')
+    for (const { namespace, name, status, chart, revision } of page)
+      releases.push({ namespace, name, status, chart, revision })
+    if (page.length < limit)
+      return releases.filter((r) => r.status !== 'uninstalled')
+  }
+}
+
 // The setup catalog supplies the archive URL and SHA-256 from its upstream
 // index.yaml. No global Helm repository is added or updated. Both operations
 // run against the same pinned package, with user values supplied on stdin.
@@ -364,6 +395,10 @@ export async function pinnedChart(a, chart, kubeVersion) {
         ],
         a.values,
       )
+    if (a.op === 'monitor.upgrade') {
+      await invoke(a, ['upgrade', ...args, '--reset-values'], a.values)
+      return
+    }
     if (a.op !== 'monitor.install') throw Error('Unknown chart operation.')
     if (a.createNamespace === true) args.push('--create-namespace')
     await invoke(a, ['install', ...args], a.values)

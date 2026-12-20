@@ -10,10 +10,11 @@ import {
 import { cluster, closeStreams } from './src/cluster.mjs'
 import { ops, cleanup } from './src/ops.mjs'
 import { cleanupHelm } from './src/helm.mjs'
-import { selection } from './src/selection.mjs'
+import { selection, publicSelection } from './src/selection.mjs'
+import { withBinding, verifyBinding } from './src/client.mjs'
 
 const server = new Server(
-  { name: 'keel-kubernetes', version: '1.1.0' },
+  { name: 'keel-kubernetes', version: '1.2.0' },
   { capabilities: { tools: {} } },
 )
 const string = { type: 'string' }
@@ -35,6 +36,14 @@ const fields = {
   },
   name: string,
   selector: string,
+  fieldSelector: string,
+  pageSize: { type: 'integer', minimum: 1, maximum: 500 },
+  continueToken: {
+    type: 'string',
+    description:
+      'Opaque token from the previous page with the same filters and page size.',
+  },
+  podName: string,
   uid: string,
   container: string,
   previous: { type: 'boolean' },
@@ -59,16 +68,16 @@ const named = [...scope, 'kind', 'name']
 const tools = [
   [
     'selection',
-    'Read Keel’s last panel view, viewNamespace and underlying resource selection, including context and UID, without credentials.',
+    'Read the current Keel view, focused pod, container or incident, and the underlying resource UID. Rebind this session after a cluster change. Check the returned context and focus before writes.',
   ],
   ['contexts', 'List contexts in the kubeconfig loaded by Keel.'],
   ['resources', 'Discover API resource kinds, including CRDs.', ['context']],
   ['namespaces', 'List namespaces in the specified context.', ['context']],
   [
     'list',
-    'List resources, optionally filtered by a Kubernetes label selector.',
+    'List resources. Pass pageSize to return items, resourceVersion and continueToken. Reuse the token with identical filters until empty.',
     [...scope, 'kind'],
-    ['selector'],
+    ['selector', 'fieldSelector', 'pageSize', 'continueToken'],
   ],
   ['get', 'Get one current Kubernetes object.', named],
   ['yaml', 'Read the live YAML manifest.', named],
@@ -79,13 +88,13 @@ const tools = [
     scope,
     ['uid'],
   ],
-  ['metrics', 'Read pod metrics.', scope, ['selector']],
+  ['metrics', 'Read pod metrics.', scope, ['selector', 'podName']],
   ['nodeMetrics', 'Read node metrics.', ['context']],
   [
     'logs',
     'Fetch recent or previous logs for a pod.',
     [...scope, 'name'],
-    ['container', 'previous', 'tail'],
+    ['container', 'previous', 'tail', 'uid'],
   ],
   [
     'revisions',
@@ -100,23 +109,23 @@ const tools = [
     [],
     true,
   ],
-  ['scale', 'Set the replica count.', [...named, 'replicas'], [], true],
-  ['restart', 'Restart a rollout.', named, [], true],
+  ['scale', 'Set the replica count.', [...named, 'replicas'], ['uid'], true],
+  ['restart', 'Restart a rollout.', named, ['uid'], true],
   [
     'rollback',
     'Restore the specified Deployment revision.',
     [...scope, 'name', 'revision'],
-    [],
+    ['uid'],
     true,
   ],
   [
     'runJob',
     'Run a CronJob now using the specified Job name.',
     [...scope, 'name', 'jobName'],
-    [],
+    ['uid'],
     true,
   ],
-  ['delete', 'Delete the named Kubernetes resource.', named, [], true],
+  ['delete', 'Delete the named Kubernetes resource.', named, ['uid'], true],
   [
     'ops.exec',
     'Execute a command and arguments in a pod container.',
@@ -234,76 +243,92 @@ const tools = [
 )
 if (new Set(tools.map((t) => t.tool.name)).size !== tools.length)
   throw Error('Duplicate MCP tool name.')
+const bindingKey = (s) =>
+  s.stamp && s.context ? JSON.stringify([s.profile, s.context, s.stamp]) : null
+let pinned = bindingKey(await selection().catch(() => ({})))
 server.setRequestHandler(ListToolsRequestSchema, async () => ({
   tools: tools.map((t) => t.tool),
 }))
-server.setRequestHandler(CallToolRequestSchema, async ({ params }) => {
-  try {
-    const spec = tools.find((s) => s.tool.name === params.name)
-    if (!spec) throw Error('Unknown Keel tool.')
-    const {
-      op,
-      tool: { inputSchema },
-    } = spec
-    const args = params.arguments || {}
-    // Validate the declared schemas, including nested form data and matchers.
-    // Compile lazily so startup is independent of the number of tools.
-    const valid = (spec.validate ??= ajv.compile(inputSchema))
-    if (!valid(args))
-      throw Error('Invalid arguments. ' + ajv.errorsText(valid.errors))
-    for (const key of inputSchema.required) {
+server.setRequestHandler(
+  CallToolRequestSchema,
+  async ({ params }, { signal }) => {
+    try {
+      const spec = tools.find((s) => s.tool.name === params.name)
+      if (!spec) throw Error('Unknown Keel tool.')
+      const {
+        op,
+        tool: { inputSchema },
+      } = spec
+      const args = params.arguments || {}
+      // Validate the declared schemas, including nested form data and matchers.
+      // Compile lazily so startup is independent of the number of tools.
+      const valid = (spec.validate ??= ajv.compile(inputSchema))
+      if (!valid(args))
+        throw Error('Invalid arguments. ' + ajv.errorsText(valid.errors))
+      for (const key of inputSchema.required) {
+        if (
+          typeof args[key] === 'string' &&
+          !args[key].trim() &&
+          key !== 'namespace'
+        )
+          throw Error('Provide ' + key + '.')
+      }
+      const s = await selection()
+      const target = bindingKey(s)
+      if (!target)
+        throw Error(
+          'Open Keel and select a working kubeconfig on this host first.',
+        )
+      if (op === 'selection') pinned = target
+      if (!pinned) pinned = target
+      if (pinned !== target)
+        throw Error(
+          'Keel changed clusters or kubeconfigs. Read keel_selection and verify the target before continuing.',
+        )
+      const a = { ...args, op, config: s.config }
+      if (op === 'fleet.drain') a.signal = signal
+      if (op === 'rollback') a.kind = 'deployments.apps'
+      if (op === 'runJob') a.kind = 'cronjobs.batch'
       if (
-        typeof args[key] === 'string' &&
-        !args[key].trim() &&
-        key !== 'namespace'
+        ['delete', 'scale', 'restart', 'rollback', 'runJob'].includes(op) &&
+        s.uid &&
+        s.context === a.context &&
+        s.kind === a.kind &&
+        s.name === a.name &&
+        s.ns === a.namespace
       )
-        throw Error('Provide ' + key + '.')
+        a.uid ||= s.uid
+      if (args.continueToken && !args.pageSize)
+        throw Error('Provide the same pageSize as the first request.')
+      const value = await withBinding(s.stamp, async () => {
+        await verifyBinding(s.config)
+        return op === 'selection'
+          ? publicSelection(s)
+          : op.startsWith('ops.')
+            ? ops(a)
+            : op.includes('.')
+              ? feature(a)
+              : cluster(a)
+      })
+      return {
+        content: [
+          {
+            type: 'text',
+            text:
+              typeof value === 'string' ? value : JSON.stringify(value ?? null),
+          },
+        ],
+      }
+    } catch (e) {
+      return {
+        isError: true,
+        content: [
+          { type: 'text', text: String(e.message || e).slice(0, 4096) },
+        ],
+      }
     }
-    const {
-      config = '',
-      view,
-      viewNamespace,
-      context,
-      namespace,
-      ns,
-      kind,
-      name,
-      uid,
-    } = await selection()
-    const a = { ...args, op, config }
-    if (op === 'rollback') a.kind = 'deployments.apps'
-    const value =
-      op === 'selection'
-        ? {
-            context,
-            namespace: ns || namespace,
-            kind,
-            name,
-            uid,
-            view,
-            viewNamespace,
-          }
-        : op.startsWith('ops.')
-          ? await ops(a)
-          : op.includes('.')
-            ? await feature(a)
-            : await cluster(a)
-    return {
-      content: [
-        {
-          type: 'text',
-          text:
-            typeof value === 'string' ? value : JSON.stringify(value ?? null),
-        },
-      ],
-    }
-  } catch (e) {
-    return {
-      isError: true,
-      content: [{ type: 'text', text: String(e.message || e).slice(0, 4096) }],
-    }
-  }
-})
+  },
+)
 server.onclose = () => {
   closeStreams()
   cleanup()

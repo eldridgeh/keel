@@ -20,6 +20,7 @@ import {
   Sparkles,
   X,
 } from 'lucide-react'
+import Wave from './Wave.jsx'
 import './Topology.css'
 
 const key = (x) => (x.namespace ? x.namespace + '/' + x.name : x.name)
@@ -79,7 +80,7 @@ function Node({ type, item, open, description, color = 'blue', children }) {
         <Icon className={color} size={19} />
         <span>
           <small>{type}</small>
-          <strong>{item.name}</strong>
+          <strong>{key(item)}</strong>
           {description && <small>{description}</small>}
         </span>
         <ArrowUpRight size={15} />
@@ -378,10 +379,19 @@ function NetworkView({ item: s, tab, data, open, choose }) {
                     <>
                       <Icon size={15} className={ready ? 'green' : 'gold'} />
                       <span>
-                        {e.pod?.name || e.target || names(e.addresses)}
+                        {e.pod?.name ||
+                          (e.target &&
+                            key({
+                              namespace: e.targetNamespace,
+                              name: e.target,
+                            })) ||
+                          names(e.addresses)}
                         <small>
                           {join([
                             e.target && names(e.addresses),
+                            e.targetKind === 'Pod' &&
+                              !e.pod &&
+                              'Pod unavailable or replaced',
                             e.node,
                             e.zone,
                           ])}
@@ -453,15 +463,23 @@ function NetworkView({ item: s, tab, data, open, choose }) {
   )
 }
 
-function StorageView({ item, tab, data, open, choose, act }) {
+// Honor both directions of the binding, including an older PV that still
+// refers to a deleted PVC with the same name as its replacement.
+function binding(pv, claim) {
+  return (
+    claim.volume === pv.name &&
+    (!pv.claim ||
+      (pv.claim === claim.name && pv.claimNamespace === claim.namespace)) &&
+    (!pv.claimUID || pv.claimUID === claim.uid)
+  )
+}
+function StorageView({ item, tab, data, open, choose, act, locked }) {
   const claim =
     tab === 'claims'
       ? item
       : data.claims.find((c) =>
           tab === 'volumes'
-            ? c.name === item.claim &&
-              c.namespace === item.claimNamespace &&
-              (!item.claimUID || item.claimUID === c.uid)
+            ? item.claim && binding(item, c)
             : tab === 'snapshots' &&
               item.claim === c.name &&
               item.namespace === c.namespace,
@@ -469,12 +487,7 @@ function StorageView({ item, tab, data, open, choose, act }) {
   const pv =
     tab === 'volumes'
       ? item
-      : claim &&
-        data.volumes.find(
-          (v) =>
-            v.name === claim.volume &&
-            (!v.claimUID || v.claimUID === claim.uid),
-        )
+      : claim && data.volumes.find((v) => binding(v, claim))
   const scName = claim?.storageClass ?? pv?.storageClass
   const sc =
     tab === 'classes' ? item : data.classes.find((c) => c.name === scName)
@@ -499,7 +512,7 @@ function StorageView({ item, tab, data, open, choose, act }) {
           />
           {item.error && <small className="gold">{item.error}</small>}
           <button
-            disabled={!item.ready}
+            disabled={locked || !item.ready}
             onClick={() => act('restore', item, claim)}
           >
             <RotateCcw size={15} />
@@ -513,6 +526,19 @@ function StorageView({ item, tab, data, open, choose, act }) {
         </>
       )}
       <Flow>
+        {tab === 'volumes' && item.claim && !claim && (
+          <small className="gold">
+            {item.claimNamespace}/{item.claim} · Claim unavailable or binding
+            changed
+          </small>
+        )}
+        {tab === 'snapshots' && item.claim && (
+          <small>
+            {claim
+              ? 'Current claim with this name. Snapshots record the source name only.'
+              : 'Source claim unavailable.'}
+          </small>
+        )}
         {claim && (
           <>
             <Node
@@ -538,9 +564,7 @@ function StorageView({ item, tab, data, open, choose, act }) {
               <Marks rows={claim.conditions} />
             </Node>
             <Edge
-              text={
-                claim.volume ? 'Bound volume reference' : 'No volume assigned'
-              }
+              text={claim.volume ? 'Volume reference' : 'No volume assigned'}
             />
           </>
         )}
@@ -598,14 +622,14 @@ function StorageView({ item, tab, data, open, choose, act }) {
         <>
           <div className="tp-wrap">
             <button
-              disabled={!bound || sc?.expansion === false}
+              disabled={locked || !bound || sc?.expansion === false}
               onClick={() => act('expand', claim, claim)}
             >
               <Expand size={15} />
               Expand
             </button>
             <button
-              disabled={!bound || !data.snapshotAPI}
+              disabled={locked || !bound || !data.snapshotAPI}
               onClick={() => act('snapshot', claim, claim)}
             >
               <Camera size={15} />
@@ -666,6 +690,7 @@ function Overlay({ draft, finish, scope, data, call }) {
   }[op]
   const submit = async (e) => {
     e.preventDefault()
+    if (busy) return
     const values = Object.fromEntries(new FormData(e.currentTarget))
     setBusy(true)
     setError('')
@@ -675,6 +700,7 @@ function Overlay({ draft, finish, scope, data, call }) {
         namespace: target.namespace,
         name: target.name,
         uid: target.uid,
+        objectVersion: target.objectVersion,
         ...values,
       })
       finish(result, values)
@@ -713,7 +739,7 @@ function Overlay({ draft, finish, scope, data, call }) {
         </section>
       ) : (
         <form onSubmit={submit}>
-          <section>
+          <fieldset disabled={busy}>
             <small>
               {scope.context} / {key(target)}
             </small>
@@ -811,7 +837,7 @@ function Overlay({ draft, finish, scope, data, call }) {
                 />
               </label>
             )}
-          </section>
+          </fieldset>
           <small role="alert" className="red">
             {error}
           </small>
@@ -829,6 +855,92 @@ function Overlay({ draft, finish, scope, data, call }) {
   )
 }
 
+const tabFor = {
+  Service: 'services',
+  NetworkPolicy: 'policies',
+  Gateway: 'gateways',
+  GatewayClass: 'gateways',
+  PersistentVolumeClaim: 'claims',
+  PersistentVolume: 'volumes',
+  StorageClass: 'classes',
+  VolumeSnapshot: 'snapshots',
+  VolumeSnapshotClass: 'snapshots',
+  VolumeSnapshotContent: 'snapshots',
+}
+const resourceFor = {
+  services: plural.Service,
+  policies: plural.NetworkPolicy,
+  gateways: plural.Gateway,
+  claims: plural.Claim,
+  volumes: plural.Volume,
+  classes: plural.StorageClass,
+  snapshots: plural.Snapshot,
+}
+const matches = (expected, actual) =>
+  key(actual) === key(expected) &&
+  (!expected.uid || expected.uid === actual.uid)
+
+function connected(obj, pods) {
+  if (!obj) return () => false
+  const { kind, metadata: m } = obj
+  const podMap = new Map(
+    (kind === 'Pod' ? [obj] : pods)
+      .filter((p) => p.metadata.namespace === m.namespace)
+      .map((p) => [key(p.metadata), p.metadata]),
+  )
+  const relatedPod = (p) => {
+    const ref = podMap.get(key(p))
+    return !!ref && matches(ref, p)
+  }
+  const route = (path) => path.kind === kind && matches(m, path)
+  return (tab, x) => {
+    if (kind === 'GatewayClass')
+      return tab === 'gateways' && x.gatewayClass === m.name
+    if (kind === 'VolumeSnapshotClass')
+      return tab === 'snapshots' && x.snapshotClass === m.name
+    if (kind === 'VolumeSnapshotContent') {
+      const ref = obj.spec?.volumeSnapshotRef
+      return (
+        tab === 'snapshots' &&
+        ref &&
+        matches(ref, x) &&
+        (!x.content || x.content === m.name)
+      )
+    }
+    if (tabFor[kind]) return tabFor[kind] === tab && matches(m, x)
+    if (tab === 'unresolved') return route(x)
+    if (tab === 'services') {
+      if (kind === 'EndpointSlice') return x.slices.some((s) => matches(m, s))
+      if (x.paths.some(route)) return true
+    }
+    if (tab === 'missing') return relatedPod(x)
+    return ['services', 'claims'].includes(tab) && x.pods.some(relatedPod)
+  }
+}
+
+// A route may have several unresolved backends and list order can change.
+// Keep the backend identity separate from the object's UID.
+function optionsFor(data, tab) {
+  const occurrences = new Map()
+  return (data?.[tab] || []).map((x) => {
+    let id = key(x)
+    if (tab === 'unresolved') {
+      const route = JSON.stringify([
+        id,
+        x.resource,
+        x.namespaceRef,
+        x.service,
+        x.port,
+        x.hosts,
+        x.matches,
+      ])
+      const n = occurrences.get(route) || 0
+      occurrences.set(route, n + 1)
+      id = route + '/' + n
+    }
+    return { x, id, uid: x.uid }
+  })
+}
 export default function Topology({
   mode,
   modal,
@@ -840,36 +952,48 @@ export default function Topology({
   refresh,
   openResource,
   ask,
+  publish,
+  namespace: browserNamespace,
 }) {
   const network = mode === 'network'
   const tabs = network ? netTabs : diskTabs
-  const tabFor = {
-    Service: 'services',
-    NetworkPolicy: 'policies',
-    Gateway: 'gateways',
-    PersistentVolumeClaim: 'claims',
-    PersistentVolume: 'volumes',
-    StorageClass: 'classes',
-    VolumeSnapshot: 'snapshots',
-  }
-  const initial = tabFor[obj?.kind]
-  const visit = useRef(visits.get(modal) || { scroll: new Map() }).current
+  const visit = useRef(
+    visits.get(modal) || {
+      scroll: new Map(),
+      origin: obj && {
+        kind: obj.kind,
+        name: obj.metadata.name,
+        namespace: obj.metadata.namespace,
+        uid: obj.metadata.uid,
+      },
+    },
+  ).current
+  const origin = visit.origin
+  const activeOrigin =
+    origin && obj?.kind === origin.kind && matches(origin, obj.metadata)
   const area = useRef(null)
-  const [tab, setTab] = useState(
-    visit.tab || (tabs[initial] ? initial : Object.keys(tabs)[0]),
-  )
+  const [chosenTab, setTab] = useState(visit.tab)
   const [picks, setPicks] = useState(visit.picks || {}),
     [draft, setDraft] = useState(null),
     [state, setState] = useState({ loading: true }),
     [version, reload] = useState(0)
   const request = useRef(call)
   request.current = call
-  const { context, config, namespace } = scope
+  const { context, config } = scope
+  // A cluster-scoped object has no metadata.namespace. Respect the browser
+  // filter unless a specific volume points directly at a named claim.
+  const namespace = origin
+    ? origin.namespace ||
+      obj?.spec?.claimRef?.namespace ||
+      obj?.spec?.volumeSnapshotRef?.namespace ||
+      browserNamespace ||
+      ''
+    : scope.namespace
   useEffect(() => {
     let active = true
     setState((prev) => ({ ...prev, loading: true }))
     request
-      .current({ op: 'topology.' + mode })
+      .current({ op: 'topology.' + mode, namespace })
       .then((data) => {
         if (active) setState({ data, at: new Date().toLocaleTimeString() })
       })
@@ -882,43 +1006,127 @@ export default function Topology({
     }
   }, [mode, context, config, namespace, version])
   const data = state.data
-  const rows = data?.[tab] || []
-  const related = new Set(obj ? pods.map((p) => key(p.metadata)) : [])
-  const options = rows.map((x, i) => ({
-    x,
-    id: tab === 'unresolved' ? key(x) + '/' + i : key(x),
-  }))
-  const selected =
-    options.find((o) => o.id === picks[tab]) ||
-    options.find(
-      ({ x }) =>
-        initial === tab &&
-        x.name === scope.name &&
-        x.namespace === (namespace || ''),
-    ) ||
-    options.find(
-      ({ x }) =>
-        x.paths?.some((p) => p.uid === obj?.metadata.uid) ||
-        x.pods?.some((p) => typeof p === 'object' && related.has(key(p))) ||
-        x.slices?.some((s) => s.uid === obj?.metadata.uid),
-    ) ||
-    options[0]
+  const linked = connected(activeOrigin ? obj : undefined, pods)
+  const initial = tabFor[origin?.kind] || Object.keys(tabs)[0]
+  const unresolved =
+    network &&
+    origin &&
+    data &&
+    !data.services.some((s) => linked('services', s)) &&
+    data.unresolved.some((p) => linked('unresolved', p))
+  const tab = chosenTab || (unresolved ? 'unresolved' : initial)
+  const options = optionsFor(data, tab)
+  const pick = picks[tab]
+  const selected = pick
+    ? options.find(
+        (o) =>
+          o.id === pick.id &&
+          (!pick.uid || pick.uid === o.uid) &&
+          (!pick.related || linked(tab, o.x)),
+      )
+    : origin
+      ? options.find(({ x }) => linked(tab, x))
+      : options[0]
   const item = selected?.x
-  const current = tab + selected?.id
+  const current = JSON.stringify([tab, selected?.id, item?.uid])
   useLayoutEffect(() => {
-    if (!item) return
     if (modal) visits.set(modal, visit)
-    visit.picks = { ...picks, [tab]: selected.id }
     visit.tab = tab
+    visit.picks = picks
+    if (!item) return
+    // Pin implicit matches too. Never silently switch to the next row (or
+    // another object at the same name) when a list refresh loses the pick.
+    if (!chosenTab) setTab(tab)
+    if (!pick || (!pick.uid && item.uid))
+      setPicks((prev) => ({
+        ...prev,
+        [tab]: {
+          id: selected.id,
+          uid: item.uid,
+          name: key(item),
+          related: pick?.related ?? (!pick && !!origin),
+        },
+      }))
     const el = area.current
     el.scrollTop = visit.scroll.get(current) || 0
     return () => {
       visit.scroll.set(current, el.scrollTop)
     }
-  }, [current, modal, visit])
+  }, [current, modal, visit, picks])
+  useEffect(() => {
+    publish?.({
+      kind: item ? item.resource || resourceFor[tab] : '',
+      name: item?.name || '',
+      uid: item?.uid || '',
+      namespace: item?.namespace ?? namespace,
+      view: network ? 'Network paths' : 'Storage',
+      tab: tabs[tab],
+    })
+  }, [publish, item, namespace, network, tab, tabs])
   const choose = (next, value) => {
     setTab(next)
-    if (value) setPicks((prev) => ({ ...prev, [next]: value }))
+    if (value) {
+      const match = optionsFor(data, next).find((o) => o.id === value)
+      setPicks((prev) => ({
+        ...prev,
+        [next]: {
+          id: value,
+          uid: match?.uid,
+          name: match ? key(match.x) : value,
+        },
+      }))
+    }
+  }
+  const missing =
+    !network &&
+    tab === 'claims' &&
+    !pick &&
+    data?.missing?.filter((p) => linked('missing', p))
+  function emptyState() {
+    const target =
+      pick ||
+      (origin &&
+      tabFor[origin.kind] === tab &&
+      ![
+        'GatewayClass',
+        'VolumeSnapshotClass',
+        'VolumeSnapshotContent',
+      ].includes(origin.kind)
+        ? {
+            id: key(origin),
+            uid: origin.uid,
+            name: origin.kind + ' ' + key(origin),
+          }
+        : null)
+    if (target) {
+      const replacement = options.find((o) => o.id === target.id)
+      if (
+        replacement &&
+        target.uid &&
+        replacement.uid &&
+        replacement.uid !== target.uid
+      )
+        return (
+          target.name +
+          ' has been replaced. The new object has a different UID.'
+        )
+      if (replacement && activeOrigin)
+        return target.name + ' is no longer linked to ' + key(origin) + '.'
+      return target.name + ' is missing or unreadable in this scope.'
+    }
+    const kind = tabs[tab].toLowerCase()
+    if (!origin) return 'No visible ' + kind + ' in this scope.'
+    if (!activeOrigin)
+      return key(origin) + ' is unavailable or has been replaced.'
+    return (
+      'No matching ' +
+      kind +
+      ' for ' +
+      origin.kind +
+      ' ' +
+      key(origin) +
+      ' in this scope.'
+    )
   }
   const warnings = [state.error, ...(data?.warnings || [])].filter(Boolean)
   const finish = (result, values) => {
@@ -1003,25 +1211,26 @@ export default function Topology({
       <select
         aria-label={'Choose ' + tabs[tab]}
         value={selected?.id || ''}
-        disabled={!rows.length}
+        disabled={!options.length}
         onChange={(e) => choose(tab, e.target.value)}
       >
-        {options.length ? (
-          options.map(({ x, id }) => (
-            <option key={id} value={id}>
-              {key(x)}
-              {tab === 'unresolved'
-                ? ' → ' + x.namespaceRef + '/' + x.service
-                : ''}
-            </option>
-          ))
-        ) : (
-          <option value="">
+        {!item && (
+          <option disabled value="">
             {state.loading
               ? 'Loading…'
-              : 'No visible ' + tabs[tab].toLowerCase()}
+              : options.length
+                ? 'Choose ' + tabs[tab].toLowerCase()
+                : 'No visible ' + tabs[tab].toLowerCase()}
           </option>
         )}
+        {options.map(({ x, id }) => (
+          <option key={id} value={id}>
+            {key(x)}
+            {tab === 'unresolved'
+              ? ' → ' + x.namespaceRef + '/' + x.service
+              : ''}
+          </option>
+        ))}
       </select>
       <div
         className="tp-scroll"
@@ -1045,23 +1254,32 @@ export default function Topology({
               data={data}
               open={openResource}
               choose={choose}
-              act={(op, target, claim) => setDraft({ op, target, claim })}
+              locked={!!state.loading || !!state.error}
+              act={(op, target, claim) => setDraft({ op, target, claim, data })}
             />
           )
+        ) : state.loading && !data ? (
+          <Wave label="Reading data" />
         ) : (
           <div className="tp-empty">
             {network ? <Network size={30} /> : <HardDrive size={30} />}
-            {state.loading
-              ? 'Reading cluster…'
-              : state.error
-                ? 'Unable to load this view'
-                : tab === 'snapshots' && !data?.snapshotAPI
-                  ? 'VolumeSnapshot API unavailable'
-                  : tab === 'gateways' && !data?.gatewayAPI
-                    ? 'Gateway API unavailable'
-                    : 'No visible ' +
-                      tabs[tab].toLowerCase() +
-                      ' in this scope'}
+            {state.error
+              ? 'Unable to load this view'
+              : tab === 'snapshots' && !data?.snapshotAPI
+                ? 'VolumeSnapshot API unavailable'
+                : tab === 'gateways' && !data?.gatewayAPI
+                  ? 'Gateway API unavailable'
+                  : emptyState()}
+            {!state.loading &&
+              missing &&
+              missing.map((p) => (
+                <small key={p.uid + '/' + p.volume}>
+                  {p.claim} · {p.reason}
+                </small>
+              ))}
+            {!state.loading && options.length > 0 && (
+              <small>Choose a resource above to inspect it separately.</small>
+            )}
           </div>
         )}
       </div>
@@ -1087,7 +1305,7 @@ export default function Topology({
         <Overlay
           draft={draft}
           scope={scope}
-          data={data}
+          data={draft.data}
           call={call}
           finish={finish}
         />

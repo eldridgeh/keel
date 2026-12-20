@@ -132,6 +132,10 @@ export async function send({ prompt, botId, agent, workspaceId }, orca) {
   }
   if (!nonempty(agent) || !nonempty(workspaceId))
     throw Error('Select an agent and workspace.')
+  if (prompt.length > 4096)
+    throw Error(
+      'Workspace prompts are limited to 4,096 characters. Shorten the draft before sending.',
+    )
   const result = await orca.host.call('agent.launch', {
     workspaceId,
     agent,

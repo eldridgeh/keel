@@ -343,3 +343,100 @@ test('custom resources expose the exact version schema and preview scoped field 
   )
   assert.equal(tools.filter((x) => x[4]).length, 4)
 })
+
+test('every editor rejects stale versions and replaced resources before writing', async (t) => {
+  const { request, writes, routes } = await setup(t)
+  assert.equal(
+    (await request('jobs', 'cronjobs.batch')).history[0].objectVersion,
+    '13',
+  )
+  assert.equal((await request('data', 'configmaps')).uid, 'one')
+  const definition =
+    '/apis/apiextensions.k8s.io/v1/customresourcedefinitions/stores.example.test'
+  routes[definition] = {
+    ...crd,
+    metadata: { resourceVersion: '47', uid: 'schema' },
+  }
+  const kind = 'stores.example.test'
+  const schema = await request('schema', kind, { uid: 'one' })
+  assert.equal(schema.uid, 'one')
+  assert.equal(schema.definitionVersion, '47')
+  const fields = {
+    fieldPath: '/spec/rules',
+    fieldJson: '[{"name":"a","enabled":false,"count":2}]',
+  }
+  for (const [op, resource, input] of [
+    ['schedule', 'cronjobs.batch', { suspend: true }],
+    ['retry', 'jobs.batch', {}],
+    ['updateField', kind, fields],
+    ['updateData', 'configmaps', { dataChanges: '{"data":{"port":"83"}}' }],
+  ]) {
+    await assert.rejects(
+      request(op, resource, { ...input, uid: 'old' }),
+      /replaced/,
+    )
+    await assert.rejects(
+      request(op, resource, { ...input, objectVersion: '12' }),
+      /changed/,
+    )
+  }
+  await assert.rejects(
+    request('updateField', kind, { ...fields, schemaVersion: 'v2' }),
+    /version has changed/,
+  )
+  await assert.rejects(
+    request('updateField', kind, { ...fields, definitionVersion: '46' }),
+    /definition has changed/,
+  )
+  assert.equal(writes.length, 0)
+  const update = {
+    ...fields,
+    uid: 'one',
+    schemaVersion: 'v1',
+    definitionVersion: '47',
+  }
+  await request('updateField', kind, { ...update, preview: true })
+  assert.deepEqual(writes[0].body[1].value, JSON.parse(fields.fieldJson))
+  routes[definition].metadata.resourceVersion = '48'
+  await assert.rejects(
+    request('updateField', kind, update),
+    /definition has changed/,
+  )
+  assert.equal(writes.length, 1)
+})
+
+test('nested custom array edits replace, remove or append only at the specified pointer', async (t) => {
+  const { request, writes, routes } = await setup(t)
+  routes['/apis/example.test/v1/namespaces/shop/stores/cart'].spec.rules = [
+    { 'a/b': true },
+  ]
+  const update = (suffix, extra = {}) =>
+    request('updateField', 'stores.example.test', {
+      fieldPath: '/spec/rules/' + suffix,
+      fieldJson: 'false',
+      preview: true,
+      ...extra,
+    })
+  await update('0/a~1b')
+  await update('0', { fieldJson: '{"other":true}' })
+  await update('-', { fieldJson: '{"other":true}' })
+  await update('0', { removeField: true })
+  for (const suffix of ['01', '-1', '1', 'length', '-/name'])
+    await assert.rejects(update(suffix), /existing array index/)
+  await assert.rejects(
+    update('-', { removeField: true }),
+    /existing array index/,
+  )
+  assert.deepEqual(
+    writes.map((w) => w.body[1]),
+    [
+      { op: 'add', path: '/spec/rules/0/a~1b', value: false },
+      { op: 'replace', path: '/spec/rules/0', value: { other: true } },
+      { op: 'add', path: '/spec/rules/-', value: { other: true } },
+      { op: 'remove', path: '/spec/rules/0' },
+    ],
+  )
+  assert.ok(
+    writes.every((w) => w.query.dryRun === 'All' && w.body[0].value === '13'),
+  )
+})

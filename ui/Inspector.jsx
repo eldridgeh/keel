@@ -1,3 +1,4 @@
+import Wave from './Wave.jsx'
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { diffLines } from 'diff'
 import { stringify } from 'yaml'
@@ -161,7 +162,9 @@ function Surface({ read, children, scroll, onScroll }) {
       onScroll={onScroll}
       aria-busy={read.pending}
     >
-      {message ? (
+      {message && !read.error ? (
+        <Wave label="Loading details" />
+      ) : message ? (
         <div className="ki-empty" role="status">
           {message}
           {read.error && <button onClick={read.reload}>Try again</button>}
@@ -269,19 +272,29 @@ function parseLog(raw, pod) {
   }
 }
 
-function Logs({ pods = [], obj, call, initialPod, notify, ask }) {
+function Logs({
+  pods = [],
+  obj,
+  call,
+  initialPod,
+  notify,
+  ask,
+  publish,
+  visit,
+}) {
   const items = obj.kind === 'Pod' ? [obj] : pods
   const podLabel = (m) =>
     obj.kind === 'Node' && m.namespace ? m.namespace + '/' + m.name : m.name
   const [choice, setChoice] = useState(
-    initialPod || (items.length > 6 ? podLabel(items[0].metadata) : ''),
+    visit?.choice ??
+      (initialPod || (items.length > 6 ? podLabel(items[0].metadata) : '')),
   )
-  const [container, setContainer] = useState('')
-  const [follow, setFollow] = useState(true)
-  const [previous, setPrevious] = useState(false)
-  const [query, setQuery] = useState('')
-  const [level, setLevel] = useState('')
-  const [tail, setTail] = useState(200)
+  const [container, setContainer] = useState(visit?.container ?? '')
+  const [follow, setFollow] = useState(visit?.follow ?? true)
+  const [previous, setPrevious] = useState(visit?.previous ?? false)
+  const [query, setQuery] = useState(visit?.query ?? '')
+  const [level, setLevel] = useState(visit?.level ?? '')
+  const [tail, setTail] = useState(visit?.tail ?? 200)
   const [detail, setDetail] = useState(null)
   const scroll = useRef(null)
   const target = items.find((i) => podLabel(i.metadata) === choice)
@@ -306,6 +319,46 @@ function Logs({ pods = [], obj, call, initialPod, notify, ask }) {
     selected,
     previous,
     tail,
+  ])
+  const focused = detail
+    ? items.find((i) => podLabel(i.metadata) === detail.pod)
+    : targets.length === 1
+      ? targets[0]
+      : null
+  const focus = {
+    tab: 'Logs',
+    pod: focused?.metadata.name,
+    podUid: focused?.metadata.uid,
+    namespace: focused?.metadata.namespace,
+    container: selected,
+    level,
+    tail,
+    previous,
+  }
+  useEffect(() => {
+    publish?.(focus)
+    if (visit)
+      Object.assign(visit, {
+        container,
+        choice,
+        follow,
+        previous,
+        tail,
+        query,
+        level,
+      })
+  }, [
+    publish,
+    visit,
+    focused,
+    container,
+    choice,
+    selected,
+    follow,
+    previous,
+    tail,
+    query,
+    level,
   ])
   const sessions = useMemo(() => new Map(), [key])
   const partialFailure = useRef('')
@@ -534,7 +587,7 @@ function Logs({ pods = [], obj, call, initialPod, notify, ask }) {
             <button
               onClick={() => {
                 setDetail(null)
-                ask(detail.pod + ' ' + detail.raw)
+                ask(detail.pod + ' ' + detail.raw, focus)
               }}
             >
               Ask agent
@@ -728,7 +781,7 @@ function Manifest(props) {
   )
 }
 
-function Events({ call, notify, ask, obj, pods = [] }) {
+function Events({ call, notify, ask, obj, pods = [], visit }) {
   const { uid, namespace } = obj.metadata
   const subjects = new Map([[uid, obj.metadata.name]])
   if (namespace && obj.kind !== 'Pod') {
@@ -749,7 +802,10 @@ function Events({ call, notify, ask, obj, pods = [] }) {
     notify,
     10000,
   )
-  const [query, setQuery] = useState('')
+  const [query, setQuery] = useState(visit?.query || '')
+  useEffect(() => {
+    if (visit) visit.query = query
+  }, [visit, query])
   const rows = (read.data || [])
     .filter((e) => !related || subject(e))
     .map((e) => ({
@@ -847,14 +903,14 @@ export function revisionDiff(versions) {
     .sort((a, b) => Number(revisionOf(b)) - Number(revisionOf(a)))
   return previous ? diffText(template(previous), template(current)) : ''
 }
-function Revisions({ call, notify, ask, obj, refresh }) {
+function Revisions({ call, notify, ask, obj, refresh, publish, visit }) {
   const read = useRead(
     () => call({ op: 'revisions', uid: obj.metadata.uid }),
     obj.metadata.uid,
     notify,
   )
-  const [left, setLeft] = useState(''),
-    [right, setRight] = useState('')
+  const [left, setLeft] = useState(visit?.left || ''),
+    [right, setRight] = useState(visit?.right || '')
   const [rollback, setRollback] = useState(''),
     [busy, setBusy] = useState(false),
     [error, setError] = useState('')
@@ -863,6 +919,15 @@ function Revisions({ call, notify, ask, obj, refresh }) {
     versions.find((v) => revisionOf(v) === id) || versions[pos]
   const a = pick(left, 1),
     b = pick(right, 0)
+  useEffect(() => {
+    if (visit) Object.assign(visit, { left, right })
+    if (a && b)
+      publish?.({
+        tab: 'Revisions',
+        revision: revisionOf(b),
+        range: revisionOf(a) + ' → ' + revisionOf(b),
+      })
+  }, [left, right, visit, publish, a, b])
   const changes = useMemo(
     () => (a && b ? diffText(template(a), template(b)) : ''),
     [a, b],
@@ -884,7 +949,11 @@ function Revisions({ call, notify, ask, obj, refresh }) {
   async function undo() {
     setBusy(true)
     try {
-      const result = await call({ op: 'rollback', revision: rollback })
+      const result = await call({
+        op: 'rollback',
+        revision: rollback,
+        uid: obj.metadata.uid,
+      })
       setRollback('')
       notify(result.trim() || 'Rollback requested')
       setLeft('')

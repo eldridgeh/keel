@@ -747,13 +747,6 @@ label.stack,
 .handoff textarea[aria-label='Question'] {
   min-height: 84px;
 }
-.skeleton {
-  height: 270px;
-  border-radius: 12px;
-  background: var(--panel);
-  border: 1px solid var(--line);
-  animation: dim 0.32s;
-}
 @media (max-width: 400px) {
   .title .status span:nth-child(2) {
     display: none;

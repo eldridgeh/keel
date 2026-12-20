@@ -7,8 +7,9 @@ import * as objects from './objects.mjs'
 import * as access from './access.mjs'
 import * as telemetry from './telemetry.mjs'
 import * as monitor from './monitor.mjs'
+import * as pipeline from './pipeline.mjs'
 
-const modules = { fleet, topology, objects, access, telemetry, monitor }
+const modules = { fleet, topology, objects, access, telemetry, monitor, pipeline }
 export const featureTools = []
 const dispatch = new Map()
 for (const [prefix, module] of Object.entries(modules)) {

@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto'
 import { parseAllDocuments } from 'yaml'
 import { api, kube } from './client.mjs'
 import { telemetry } from './telemetry.mjs'
-import { pinnedChart } from './helm.mjs'
+import { monitorReleases, pinnedChart } from './helm.mjs'
 
 // Chart versions, archive URLs and digests come from these repositories'
 // index.yaml files. Keep the version and digest together when updating.
@@ -43,7 +43,7 @@ function chart(repo, chart, version, sha256) {
     source,
   }
 }
-const components = [
+export const components = [
   {
     id: 'metricsServer',
     name: 'Metrics Server',
@@ -201,7 +201,7 @@ export const tools = [
   ],
 ]
 
-function inventory(yaml) {
+export function inventory(yaml) {
   const resources = []
   for (const doc of parseAllDocuments(yaml)) {
     if (doc.errors.length)
@@ -229,12 +229,12 @@ function inventory(yaml) {
     throw Error('These values render no Kubernetes resources.')
   return resources
 }
-async function clusterInfo(a) {
+export async function clusterInfo(a) {
   const kc = await kube(a)
   const { gitVersion } = await api(a, '/version')
   return { server: kc.getCurrentCluster().server, gitVersion }
 }
-function checkName(value, label, max) {
+export function checkName(value, label, max) {
   if (
     typeof value !== 'string' ||
     !value ||
@@ -248,9 +248,134 @@ function checkName(value, label, max) {
     )
 }
 
+// Workloads can exist before a Service is available, or with a Service
+// deliberately disabled. Match chart names before less-specific aliases so
+// prometheus-node-exporter does not hide a missing Prometheus server.
+function componentId(value) {
+  if (!value) return
+  const name = value.replace(/-\d+\.\d+\.\d+.*$/, '')
+  if (/(^|-)metrics-server$/.test(name)) return 'metricsServer'
+  if (/(^|-)node-?exporter$/.test(name)) return 'nodeExporter'
+  if (/(^|-)kube-state-metrics$/.test(name)) return 'kubeStateMetrics'
+  if (/(^|-)(vm)?alertmanager(?:-|$)/.test(name)) return 'alertmanager'
+  if (/(^|-)(victoria-?metrics|vm-?single|vmselect)(-|$)/.test(name))
+    return 'victoriaMetrics'
+  if (/(^|-)(victoria-?logs|vl-?single|vlselect)(-|$)/.test(name))
+    return 'victoriaLogs'
+  if (/(^|-)(victoria-?traces|vt-?single|vtselect)(-|$)/.test(name))
+    return 'victoriaTraces'
+  if (/(^|-)prometheus(-server|-stack)?$/.test(name)) return 'prometheus'
+}
+
+async function records(a, read, kind, path) {
+  // No Helm download on catalog open. Request metadata only, with no
+  // fallback to full Secret bodies. Check actual chart IDs during review.
+  const query = new URLSearchParams({ limit: '500' })
+  if (kind === 'Helm release') query.set('labelSelector', 'owner=helm')
+  const signal = AbortSignal.timeout(15000)
+  const matches = new Map()
+  for (;;) {
+    const page = await read(a, path + '?' + query, {
+      signal,
+      headers: {
+        Accept:
+          'application/json;as=PartialObjectMetadataList;g=meta.k8s.io;v=v1',
+      },
+    })
+    if (!Array.isArray(page?.items)) throw Error('Expected a metadata list.')
+    for (const { metadata: m } of page.items) {
+      const labels = m.labels || {}
+      const release = kind === 'Helm release'
+      const name = release ? labels.name : m.name
+      const id = [
+        labels['helm.sh/chart'],
+        labels['app.kubernetes.io/name'],
+        labels.app,
+        name,
+      ]
+        .map(componentId)
+        .find(Boolean)
+      if (!id || !name || (release && labels.status === 'uninstalled')) continue
+      if (release && labels.status === 'superseded') continue
+      matches.set(id, kind + ' ' + m.namespace + '/' + name)
+    }
+    if (!page.metadata?.continue) return matches
+    query.set('continue', page.metadata.continue)
+  }
+}
+
+export async function discoverMonitoring(
+  a,
+  { query = telemetry, read = api, list = monitorReleases } = {},
+) {
+  const scope = { config: a.config, context: a.context, namespace: '' }
+  const catalog = a.op === 'monitor.catalog'
+  const paths = [
+    ['Deployment', '/apis/apps/v1/deployments'],
+    ['DaemonSet', '/apis/apps/v1/daemonsets'],
+    ['StatefulSet', '/apis/apps/v1/statefulsets'],
+  ]
+  if (catalog) paths.push(['Helm release', '/api/v1/secrets'])
+  const [data, results, releases] = await Promise.all([
+    query({ ...scope, op: 'telemetry.discover' }),
+    Promise.allSettled(
+      paths.map(([kind, path]) => records(scope, read, kind, path)),
+    ),
+    catalog ? [] : list(scope),
+  ])
+  const warnings = [...(data.warnings || [])]
+  const found = new Map()
+  const gaps = []
+  for (const [i, result] of results.entries()) {
+    if (result.status === 'fulfilled') {
+      for (const [id, record] of result.value) found.set(id, record)
+    } else {
+      gaps.push(
+        'Could not list ' +
+          paths[i][0] +
+          ' metadata · ' +
+          String(result.reason.message).slice(0, 250),
+      )
+    }
+  }
+  warnings.push(...gaps)
+  for (const release of releases) {
+    const id = componentId(release.chart) || componentId(release.name)
+    if (id)
+      found.set(
+        id,
+        'Helm release ' +
+          release.namespace +
+          '/' +
+          release.name +
+          ' (' +
+          release.status +
+          ')',
+      )
+  }
+  const sources = data.sources.map((s) => {
+    if (s.status !== 'missing') return s
+    if (found.has(s.id))
+      return {
+        ...s,
+        status: 'installed',
+        detail:
+          found.get(s.id) +
+          ' detected without a matching Service. Inspect the existing installation before adding another.',
+      }
+    if (gaps.length) return { ...s, status: 'error', detail: gaps.join(' ') }
+    return s
+  })
+  return { ...data, sources, warnings, releases }
+}
+
 export async function monitor(
   a,
-  { discover = telemetry, info = clusterInfo, run = pinnedChart } = {},
+  {
+    discover = () => discoverMonitoring(a),
+    info = clusterInfo,
+    run = pinnedChart,
+  } = {},
 ) {
   if (!a.context) throw Error('Choose a cluster context.')
   if (!tools.some(([op]) => op === a.op))
@@ -269,7 +394,11 @@ export async function monitor(
       throw Error('Review the proposed installation first.')
   }
   // A namespace filter could hide an existing installation in kube-system.
-  const { sources, warnings = [] } = await discover({
+  const {
+    sources,
+    warnings = [],
+    releases = [],
+  } = await discover({
     op: 'telemetry.discover',
     config: a.config,
     context: a.context,
@@ -291,6 +420,8 @@ export async function monitor(
         selected.name +
         ' is missing. Refresh monitoring setup.',
     )
+  if (releases.some((r) => r.namespace === a.namespace && r.name === a.release))
+    throw Error('This release name is already in use. Inspect it under Helm.')
   const { server, gitVersion } = await info(a)
   const { component, release, context, namespace } = a
   const { chart, name, version, sha256 } = selected

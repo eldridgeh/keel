@@ -18,7 +18,6 @@ import {
   Clock3,
   Database,
   GitCompare,
-  LoaderCircle,
   PauseCircle,
   Play,
   Plus,
@@ -32,6 +31,7 @@ import {
   Waypoints,
   X,
 } from 'lucide-react'
+import Wave from './Wave.jsx'
 import './Telemetry.css'
 
 const when = (t) =>
@@ -74,16 +74,89 @@ const periods = [
   [10080, '7 days'],
 ]
 
+// A child dialog can replace this panel. Keep its visit in memory only while
+// the parent modal is reachable. Tabs have independent snapshots and scroll.
+const visits = new WeakMap()
+const View = React.createContext(null)
+function useSaved(key, initial) {
+  const { visit } = React.useContext(View)
+  const [value, set] = useState(() =>
+    Object.hasOwn(visit, key) ? visit[key] : initial,
+  )
+  useLayoutEffect(() => {
+    visit[key] = value
+  }, [visit, key, value])
+  return [value, set]
+}
+
+function useInvestigation(report, details) {
+  const { publish, active, tab, namespace } = React.useContext(View)
+  const key = JSON.stringify({
+    tab,
+    namespace,
+    observedAt: report.time ? new Date(report.time).toISOString() : undefined,
+    endpoint: report.data?.endpoint,
+    source: report.data?.source,
+    ...details,
+  })
+  useEffect(() => {
+    if (active && publish) publish(JSON.parse(key))
+  }, [active, key, publish])
+}
+
+function Scroll({ children }) {
+  const { active, visit } = React.useContext(View)
+  const ref = useRef()
+  // The sheet's layout effect opens the native dialog. A hidden scroll
+  // container would otherwise clamp the restored offset to zero.
+  useEffect(() => {
+    if (!active) return
+    const area = ref.current
+    area.scrollTop = visit.scroll || 0
+    if (
+      visit.trigger != null &&
+      area.parentElement.querySelector('.kt-layer')
+    ) {
+      area
+        .querySelectorAll('button.kt-row')
+        [visit.trigger]?.focus({ preventScroll: true })
+    }
+  }, [active, visit])
+  return (
+    <div
+      ref={ref}
+      className="kt-scroll"
+      onClickCapture={(e) => {
+        const row = e.target.closest('button.kt-row')
+        if (row)
+          visit.trigger = [
+            ...e.currentTarget.querySelectorAll('button.kt-row'),
+          ].indexOf(row)
+      }}
+      onScroll={(e) => {
+        if (active) visit.scroll = e.currentTarget.scrollTop
+      }}
+    >
+      {children}
+    </div>
+  )
+}
+
 // Preserve the last good snapshot only for the exact same request. Never
 // label a previous endpoint or time range as the current selection.
-function useReport(call, args) {
+function useReport(call, args, key = 'report') {
   const signature = JSON.stringify(args)
-  const [state, set] = useState(initial)
+  const [state, set] = useSaved(key, initial)
+  const restored = useRef(state.key === signature && !state.pending)
   const [version, bump] = useState(0)
   const invoke = useRef(call)
   invoke.current = call
   useEffect(() => {
     if (!args) return
+    if (restored.current) {
+      restored.current = false
+      return
+    }
     let active = true
     const same = (s) => (s.key === signature ? s : initial)
     set((s) => ({ ...same(s), key: signature, pending: true, error: null }))
@@ -114,10 +187,15 @@ function useReport(call, args) {
 
 function Layer({ title, close, children, busy = false }) {
   const host = useRef(null)
-  useLayoutEffect(() => {
+  useEffect(() => {
     const node = host.current
+    const opener = document.activeElement
+    // Restore nested details after the containing sheet enters the top layer.
     node.showModal()
-    return () => node.close()
+    return () => {
+      node.close()
+      if (opener?.isConnected) opener.focus({ preventScroll: true })
+    }
   }, [])
   return (
     <dialog
@@ -194,10 +272,7 @@ function Results({ report, children }) {
   return (
     <div className="kt-empty" role="status">
       {report.pending ? (
-        <>
-          <LoaderCircle className="kt-spin" />
-          Reading data…
-        </>
+        <Wave label="Reading data" />
       ) : (
         <>
           <TriangleAlert className="gold" />
@@ -225,7 +300,96 @@ function Range({ minutes, set }) {
   )
 }
 
-function Endpoint({ source, value, set }) {
+function Endpoint({ source, value, set, custom = false, metrics }) {
+  const [edit, change] = useState(null)
+  const [store, choose] = useState('')
+  const selected = value || source?.endpoint || ''
+  if (custom)
+    return (
+      <>
+        <button
+          type="button"
+          className="kt-target"
+          aria-label="Service endpoint"
+          title={selected || 'Choose a Service endpoint'}
+          onClick={() => {
+            change(selected)
+            choose(metrics || '')
+          }}
+        >
+          <Database size={14} />
+          <span className="kt-cut">{value || 'Service'}</span>
+        </button>
+        {edit !== null && (
+          <Layer title="Service endpoint" close={() => change(null)}>
+            <form
+              className="kt-edit"
+              onSubmit={(e) => {
+                e.preventDefault()
+                if (metrics)
+                  set(
+                    edit.trim() ? { source: store, endpoint: edit.trim() } : {},
+                  )
+                else set(edit.trim())
+                change(null)
+              }}
+            >
+              {metrics && (
+                <label>
+                  Metrics source
+                  <select
+                    value={store}
+                    onChange={(e) => {
+                      choose(e.target.value)
+                      change('')
+                    }}
+                  >
+                    <option value="prometheus">Prometheus</option>
+                    <option value="victoriaMetrics">VictoriaMetrics</option>
+                  </select>
+                </label>
+              )}
+              {source?.endpoints?.length > 0 && (
+                <label>
+                  Discovered Services
+                  <select
+                    value={source.endpoints.includes(edit) ? edit : ''}
+                    onChange={(e) => change(e.target.value)}
+                  >
+                    <option value="">Custom Service</option>
+                    {source.endpoints.map((endpoint) => (
+                      <option key={endpoint}>{endpoint}</option>
+                    ))}
+                  </select>
+                </label>
+              )}
+              <label>
+                Kubernetes Service
+                <input
+                  placeholder="namespace/service:port"
+                  autoComplete="off"
+                  spellCheck={false}
+                  title="namespace/service:port"
+                  pattern="(?:[a-z0-9]|-)+/(?:[a-z0-9]|-)+:[0-9]+"
+                  value={edit}
+                  onChange={(e) => change(e.target.value)}
+                />
+              </label>
+              <small>
+                Use a Service port in this cluster. Leave blank for automatic
+                selection.
+              </small>
+              <div className="kt-strip">
+                <button type="button" onClick={() => change('')}>
+                  Reset
+                </button>
+                <button className="primary">Use endpoint</button>
+              </div>
+            </form>
+          </Layer>
+        )}
+      </>
+    )
   if (!(source?.endpoints?.length > 1)) return null
   return (
     <select
@@ -377,7 +541,8 @@ function Samples({ source, call, nodes, close }) {
 }
 
 function Sources({ report, call, open, go }) {
-  const [detail, inspect] = useState(null)
+  const [detail, inspect] = useSaved('sourceDetail', null)
+  useInvestigation(report, { source: detail?.id, endpoint: detail?.endpoint })
   const list = report.data?.sources || []
   const groups = [
     [
@@ -402,7 +567,7 @@ function Sources({ report, call, open, go }) {
           Set up monitoring
         </button>
       </div>
-      <div className="kt-scroll">
+      <Scroll>
         <Results report={report}>
           <div className="kt-sources">
             {groups.map(([title, ids]) => (
@@ -446,7 +611,9 @@ function Sources({ report, call, open, go }) {
                               : ''}
                           </strong>
                           <small title={s.detail || s.endpoint}>
-                            {s.endpoint || s.detail || 'No endpoint'}
+                            {s.status === 'empty'
+                              ? s.detail
+                              : s.endpoint || s.detail || 'No endpoint'}
                           </small>
                         </span>
                         <span className={active ? 'green' : 'muted'}>
@@ -460,10 +627,11 @@ function Sources({ report, call, open, go }) {
             ))}
           </div>
         </Results>
-      </div>
+      </Scroll>
       <Status report={report} />
       {detail &&
-        (detail.status === 'ready' ? (
+        (detail.status === 'ready' ||
+        (detail.status === 'empty' && !sourceTabs[detail.id]) ? (
           <Samples
             source={detail}
             nodes={report.data.nodes || []}
@@ -672,24 +840,52 @@ function Charts({ series }) {
   )
 }
 
-function Query({ call, scope, sources, logs = false, selected, ask }) {
+// Publish only executed queries. LogsQL accepts arbitrary free text, while
+// PromQL label values can be credentials or identifiers. Keep presets intact.
+function querySummary(query, logs, examples) {
+  if (Object.values(examples).includes(query)) return query
+  if (logs) return 'Custom LogsQL (search values omitted)'
+  const masked = query
+    .replace(/"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|`[^`]*`/g, '…')
+    .replace(/#[^\n]*/g, '')
+    .trim()
+  return /["'`]|bearer|password|secret|token|api[_-]?key/i.test(masked)
+    ? 'Custom metrics query (values omitted)'
+    : masked.slice(0, 600)
+}
+function Query({
+  call,
+  scope,
+  sources,
+  logs = false,
+  selected,
+  setSource,
+  ask,
+}) {
   const ns = scope.namespace
-  const first = logs
+  const source = logs
     ? 'victoriaLogs'
     : selected ||
-      (sources.find((s) => s.id === 'victoriaMetrics' && s.status === 'ready')
-        ? 'victoriaMetrics'
-        : 'prometheus')
-  const [choice, setSource] = useState('')
-  const source = choice || first
-  const [endpoint, setEndpoint] = useState(''),
-    [minutes, setMinutes] = useState(60)
+      ['ready', 'empty']
+        .map((status) =>
+          ['victoriaMetrics', 'prometheus'].find((id) =>
+            sources.some((s) => s.id === id && s.status === status),
+          ),
+        )
+        .find(Boolean) ||
+      'prometheus'
+  const service = sources.find((s) => s.id === source)
+  const [override, setOverride] = useSaved('endpoint', {}),
+    [minutes, setMinutes] = useSaved('minutes', 60)
+  const endpoint = override.source === source ? override.value : ''
+  const setEndpoint = (value) => setOverride({ source, value })
   const namespaceFilter = ns
     ? [
         'namespace',
         'kubernetes.pod_namespace',
         'k8s.namespace.name',
         'kubernetes.namespace',
+        'kubernetes.namespace_name',
       ]
         .map((f) => f + ':=' + JSON.stringify(ns))
         .join(' OR ')
@@ -718,17 +914,26 @@ function Query({ call, scope, sources, logs = false, selected, ask }) {
           (ns ? '{namespace=' + JSON.stringify(ns) + '}' : '') +
           '[15m]))',
       }
-  const [query, run] = useState(Object.values(examples)[0]),
-    [draft, edit] = useState(query)
-  const [entry, show] = useState(null)
+  const [query, run] = useSaved('query', Object.values(examples)[0]),
+    [draft, edit] = useSaved('draft', query)
+  const [entry, show] = useSaved('entry', null)
   const report = useReport(call, {
     op: logs ? 'telemetry.logs' : 'telemetry.range',
     query,
     minutes,
     source,
-    endpoint,
+    endpoint: endpoint || service?.endpoint || '',
     limit: 200,
   })
+  const evidence = {
+    source,
+    minutes,
+    query: querySummary(query, logs, examples),
+    endpoint: report.data?.endpoint || endpoint || service?.endpoint,
+    incidentTime: entry?.time,
+    pod: entry?.fields?.['k8s.pod.name'] || entry?.fields?.pod,
+  }
+  useInvestigation(report, evidence)
   const rows = logs ? report.data?.entries : report.data?.series
   const language = logs
     ? 'LogsQL'
@@ -750,7 +955,7 @@ function Query({ call, scope, sources, logs = false, selected, ask }) {
             value={source}
             onChange={(e) => {
               setSource(e.target.value)
-              setEndpoint('')
+              setOverride({})
             }}
           >
             {['victoriaMetrics', 'prometheus'].map((v) => (
@@ -760,11 +965,7 @@ function Query({ call, scope, sources, logs = false, selected, ask }) {
             ))}
           </select>
         )}
-        <Endpoint
-          source={sources.find((s) => s.id === source)}
-          value={endpoint}
-          set={setEndpoint}
-        />
+        <Endpoint custom source={service} value={endpoint} set={setEndpoint} />
         <select
           aria-label="Query presets"
           value=""
@@ -810,7 +1011,7 @@ function Query({ call, scope, sources, logs = false, selected, ask }) {
           Run
         </button>
       </div>
-      <div className="kt-scroll">
+      <Scroll>
         <Results report={report}>
           <small className="kt-cut" title={query}>
             {language} · {rows?.length || 0} {logs ? 'entries' : 'series'}
@@ -838,8 +1039,10 @@ function Query({ call, scope, sources, logs = false, selected, ask }) {
             <Charts series={rows} />
           )}
         </Results>
-      </div>
-      <Status report={report} />
+      </Scroll>
+      <Status report={report}>
+        {report.data && <Evidence ask={ask} value={evidence} />}
+      </Status>
       {entry && (
         <Layer title="Log entry" close={() => show(null)}>
           <small>{when(entry.time)}</small>
@@ -939,13 +1142,19 @@ function Waterfall({ trace, close, ask }) {
 }
 
 function Traces({ sources, call, ask }) {
-  const [endpoint, setEndpoint] = useState(''),
-    [minutes, setMinutes] = useState(60)
-  const [service, pick] = useState(''),
-    [traceId, setId] = useState(''),
-    [draft, edit] = useState('')
-  const [detail, view] = useState(null)
-  const list = useReport(call, { op: 'telemetry.traces', endpoint })
+  const [endpoint, setEndpoint] = useSaved('endpoint', ''),
+    [minutes, setMinutes] = useSaved('minutes', 60)
+  const [service, pick] = useSaved('service', ''),
+    [traceId, setId] = useSaved('traceId', ''),
+    [draft, edit] = useSaved('draft', '')
+  const [detail, view] = useSaved('detail', null)
+  const target = sources.find((s) => s.id === 'victoriaTraces')
+  const selected = endpoint || target?.endpoint || ''
+  const list = useReport(
+    call,
+    { op: 'telemetry.traces', endpoint: selected },
+    'list',
+  )
   const report = useReport(
     call,
     service || traceId
@@ -954,12 +1163,21 @@ function Traces({ sources, call, ask }) {
           service,
           traceId,
           minutes,
-          endpoint,
+          endpoint: selected,
           limit: 30,
         }
       : null,
   )
   const reading = service || traceId ? report : list
+  useInvestigation(reading, {
+    source: 'victoriaTraces',
+    endpoint: selected,
+    minutes,
+    service,
+    traceId:
+      detail?.traceID ||
+      (/^(?:[a-f0-9]{16}|[a-f0-9]{32})$/i.test(traceId) ? traceId : undefined),
+  })
   const change = (id) => {
     setEndpoint(id)
     pick('')
@@ -970,11 +1188,7 @@ function Traces({ sources, call, ask }) {
     <div className="kt-page">
       <div className="kt-tools">
         <b>VictoriaTraces</b>
-        <Endpoint
-          source={sources.find((s) => s.id === 'victoriaTraces')}
-          value={endpoint}
-          set={change}
-        />
+        <Endpoint custom source={target} value={endpoint} set={change} />
         <select
           className="kt-endpoint"
           value={service}
@@ -1006,7 +1220,7 @@ function Traces({ sources, call, ask }) {
         <SearchBox value={draft} set={edit} placeholder="Trace ID" />
         <button disabled={!draft.trim()}>Find trace</button>
       </form>
-      <div className="kt-scroll">
+      <Scroll>
         <Results report={reading}>
           {!traceId && !service ? (
             <div className="kt-empty">
@@ -1041,7 +1255,7 @@ function Traces({ sources, call, ask }) {
             })
           )}
         </Results>
-      </div>
+      </Scroll>
       <Status report={reading} />
       {detail && (
         <Waterfall trace={detail} ask={ask} close={() => view(null)} />
@@ -1190,18 +1404,26 @@ function Silence({
 
 function Alerts({ call, scope, notify, sources, ask }) {
   const source = sources.find((s) => s.id === 'alertmanager')
-  const [endpoint, setEndpoint] = useState(''),
-    [global, all] = useState(false)
-  const [silences, switchTo] = useState(false),
-    [filter, find] = useState('')
-  const [detail, view] = useState(null),
-    [edit, form] = useState(null)
+  const [endpoint, setEndpoint] = useSaved('endpoint', ''),
+    [global, all] = useSaved('global', false)
+  const [silences, switchTo] = useSaved('silences', false),
+    [filter, find] = useSaved('filter', '')
+  const [detail, view] = useSaved('detail', null),
+    [edit, form] = useSaved('edit', null)
   const namespace = global ? '' : scope.namespace
   const selected = endpoint || source?.endpoint
   const report = useReport(call, {
     op: 'telemetry.alerts',
     namespace,
     endpoint: selected,
+  })
+  useInvestigation(report, {
+    source: 'alertmanager',
+    endpoint: selected,
+    namespace,
+    filter: silences ? 'Silences' : 'Alerts',
+    pod: detail?.labels?.pod,
+    incidentTime: detail?.startsAt,
   })
   const rows = (report.data?.[silences ? 'silences' : 'alerts'] || []).filter(
     (row) => json(row).toLowerCase().includes(filter.toLowerCase()),
@@ -1243,7 +1465,7 @@ function Alerts({ call, scope, notify, sources, ask }) {
           </button>
         ))}
       </div>
-      <div className="kt-scroll">
+      <Scroll>
         <Results report={report}>
           {!rows.length ? (
             <div className="kt-empty">
@@ -1288,7 +1510,7 @@ function Alerts({ call, scope, notify, sources, ask }) {
             })
           )}
         </Results>
-      </div>
+      </Scroll>
       <Status report={report} />
       {detail && (
         <Layer
@@ -1338,18 +1560,31 @@ const incidentMarks = {
   throttle: [ChartNoAxesCombined, 'gold'],
 }
 function Timeline({ call, obj, scope, openResource, ask }) {
-  const [minutes, set] = useState(60)
-  const [filter, pick] = useState(''),
-    [query, search] = useState('')
-  const [detail, inspect] = useState(null),
-    [podsVisible, toggle] = useState(false)
+  const [minutes, set] = useSaved('minutes', 60)
+  const [target, select] = useSaved('target', {})
+  const [filter, pick] = useSaved('filter', ''),
+    [query, search] = useSaved('query', '')
+  const [detail, inspect] = useSaved('detail', null),
+    [podsVisible, toggle] = useSaved('podsVisible', false)
   const report = useReport(call, {
     op: 'telemetry.investigate',
     minutes,
     uid: obj?.metadata?.uid,
+    ...target,
   })
   const { data } = report
   const pods = data?.pods || []
+  const pod =
+    detail?.pod || (obj?.kind === 'Pod' ? obj.metadata.name : undefined)
+  useInvestigation(report, {
+    minutes,
+    filter,
+    ...target,
+    pod,
+    podUid: pods.find((p) => p.name === pod)?.uid,
+    incidentTime: detail?.time,
+    incidentType: detail?.type,
+  })
   const incidents = useMemo(
     () =>
       [...(data?.timeline || [])].sort(
@@ -1370,6 +1605,13 @@ function Timeline({ call, obj, scope, openResource, ask }) {
     <div className="kt-page">
       <div className="kt-tools">
         <Range minutes={minutes} set={set} />
+        <Endpoint
+          custom
+          metrics={target.source || data?.source || 'prometheus'}
+          value={target.endpoint}
+          source={data}
+          set={select}
+        />
         <select
           value={filter}
           aria-label="Incident type"
@@ -1392,13 +1634,15 @@ function Timeline({ call, obj, scope, openResource, ask }) {
           Pods · {pods.length}
         </button>
       </div>
-      <div className="kt-scroll">
+      <Scroll>
         <Results report={report}>
           {data?.series?.length > 0 && (
             <>
               <div className="kt-strip kt-caption">
                 <h4>Workload history</h4>
-                <small>{sourceNames[data.source] || data.source}</small>
+                <small title={data.endpoint}>
+                  {sourceNames[data.source] || data.source}
+                </small>
               </div>
               <Charts series={data.series} />
             </>
@@ -1445,7 +1689,7 @@ function Timeline({ call, obj, scope, openResource, ask }) {
             )
           })}
         </Results>
-      </div>
+      </Scroll>
       <Status report={report}>
         {data && (
           <Evidence
@@ -1510,17 +1754,18 @@ const tabs = {
   Alerts: Bell,
 }
 function Monitoring(props) {
-  const [tab, select] = useState('Sources')
-  const [visited, keep] = useState({ Sources: true })
-  const [backend, setBackend] = useState('')
+  const [tab, select] = useSaved('tab', 'Sources')
+  const [visited, keep] = useSaved('visited', { Sources: true })
+  const [backend, setBackend] = useSaved('backend', '')
+  const { visit } = React.useContext(View)
   const report = useReport(props.call, { op: 'telemetry.discover' })
-  const lastRefresh = useRef(props.version)
+  const [lastRefresh, remember] = useSaved('lastRefresh', props.version)
   useEffect(() => {
-    if (lastRefresh.current !== props.version) {
-      lastRefresh.current = props.version
+    if (lastRefresh !== props.version) {
+      remember(props.version)
       report.reload()
     }
-  }, [props.version])
+  }, [lastRefresh, props.version])
   function open(title, id) {
     if (title === 'Metrics' && id) setBackend(id)
     keep((v) => ({ ...v, [title]: true }))
@@ -1542,37 +1787,86 @@ function Monitoring(props) {
         ))}
       </div>
       {Object.keys(visited).map((name) => (
-        <div key={name} className="kt-view" hidden={name !== tab}>
-          {name === 'Sources' ? (
-            <Sources
-              report={report}
-              call={props.call}
-              open={open}
-              go={props.go}
-            />
-          ) : name === 'Metrics' ? (
-            <Query {...shared} key={backend} selected={backend} />
-          ) : name === 'Logs' ? (
-            <Query {...shared} logs />
-          ) : name === 'Traces' ? (
-            <Traces {...shared} />
-          ) : (
-            <Alerts {...shared} />
-          )}
-        </div>
+        <View.Provider
+          key={name}
+          value={{
+            visit: visit.views[name],
+            tab: name,
+            active: name === tab,
+            publish: props.publish,
+            namespace: props.scope.namespace,
+          }}
+        >
+          <div className="kt-view" hidden={name !== tab}>
+            {name === 'Sources' ? (
+              <Sources
+                report={report}
+                call={props.call}
+                open={open}
+                go={props.go}
+              />
+            ) : name === 'Metrics' ? (
+              <Query {...shared} selected={backend} setSource={setBackend} />
+            ) : name === 'Logs' ? (
+              <Query {...shared} logs />
+            ) : name === 'Traces' ? (
+              <Traces {...shared} />
+            ) : (
+              <Alerts {...shared} />
+            )}
+          </div>
+        </View.Provider>
       ))}
     </>
   )
 }
 
-export default function Telemetry(props) {
+function Session({ scopeKey, ...props }) {
+  const { modal, scope, publish } = props
+  const [visit] = useState(() => {
+    const previous = visits.get(modal)
+    return previous?.scopeKey === scopeKey
+      ? previous
+      : {
+          scopeKey,
+          views: Object.fromEntries(
+            Object.keys(tabs).map((name) => [name, {}]),
+          ),
+        }
+  })
+  useLayoutEffect(() => {
+    if (modal) visits.set(modal, visit)
+  }, [modal, visit])
   return (
-    <div className="kt kt-panel">
-      {props.mode === 'timeline' ? (
-        <Timeline {...props} />
-      ) : (
-        <Monitoring {...props} />
-      )}
-    </div>
+    <View.Provider
+      value={{
+        visit,
+        tab: 'Timeline',
+        active: true,
+        publish,
+        namespace: scope.namespace,
+      }}
+    >
+      <div className="kt kt-panel">
+        {props.mode === 'timeline' ? (
+          <Timeline {...props} />
+        ) : (
+          <Monitoring {...props} />
+        )}
+      </div>
+    </View.Provider>
   )
+}
+
+export default function Telemetry(props) {
+  const { scope, obj, mode } = props
+  const scopeKey = JSON.stringify([
+    mode,
+    scope.config,
+    scope.context,
+    scope.namespace,
+    scope.name,
+    obj?.metadata?.uid,
+  ])
+  return <Session key={scopeKey} {...props} scopeKey={scopeKey} />
 }

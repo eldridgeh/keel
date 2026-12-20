@@ -39,14 +39,16 @@ test(
       else process.env[homeKey] = prevHome
       await rm(home, { force: true, recursive: true })
     })
-    const groups = ['apps/v1', 'tekton.dev/v1'].map((groupVersion) => {
-      const [name, version] = groupVersion.split('/')
-      return {
-        name,
-        versions: [{ groupVersion, version }],
-        preferredVersion: { groupVersion, version },
-      }
-    })
+    const groups = ['apps/v1', 'tekton.dev/v1', 'metrics.k8s.io/v1beta1'].map(
+      (groupVersion) => {
+        const [name, version] = groupVersion.split('/')
+        return {
+          name,
+          versions: [{ groupVersion, version }],
+          preferredVersion: { groupVersion, version },
+        }
+      },
+    )
     const pod = {
       apiVersion: 'v1',
       kind: 'Pod',
@@ -73,6 +75,13 @@ test(
         namespaces: 'Namespace',
         events: 'Event',
       }),
+      '/apis/metrics.k8s.io/v1beta1': discovery('metrics.k8s.io/v1beta1', {
+        pods: 'PodMetrics',
+      }),
+      '/apis/metrics.k8s.io/v1beta1/namespaces/shop/pods/api': {
+        metadata: pod.metadata,
+        containers: [],
+      },
       '/apis/apps/v1': discovery('apps/v1', { deployments: 'Deployment' }),
       '/apis/tekton.dev/v1': discovery('tekton.dev/v1', {
         pipelineruns: 'PipelineRun',
@@ -88,13 +97,52 @@ test(
       ]),
       '/apis/tekton.dev/v1/namespaces/shop/pipelineruns/checkout-build': run,
     }
-    let follow,
+    let watched,
+      follow,
       opened = 0,
       patch
     const queries = new Map()
     const server = createServer(async (req, res) => {
       const { pathname, searchParams } = new URL(req.url, 'http://127.0.0.1')
       queries.set(pathname, searchParams)
+      if (searchParams.get('watch')) {
+        if (searchParams.get('resourceVersion') === 'old') {
+          res.statusCode = 410
+          return res.end(JSON.stringify({ message: 'Expired' }))
+        }
+        watched = res
+        const change = (type, resourceVersion) =>
+          JSON.stringify({
+            type,
+            object: { ...pod, metadata: { ...pod.metadata, resourceVersion } },
+          }) + '\n'
+        res.write(
+          change('ADDED', '2') +
+            change('MODIFIED', '3') +
+            change('BOOKMARK', '4'),
+        )
+        return
+      }
+      if (searchParams.get('limit') === '1') {
+        const next = searchParams.get('continue') === 'token+1'
+        const item = {
+          ...pod,
+          metadata: { ...pod.metadata, managedFields: [{}] },
+          kind: 'Secret',
+          data: { password: 'redacted' },
+        }
+        return res.end(
+          JSON.stringify({
+            items: next ? [] : [item],
+            metadata: {
+              continue: next ? '' : 'token+1',
+              remainingItemCount: next ? 0 : 1,
+              resourceVersion: '1',
+            },
+          }),
+        )
+      }
+
       if (pathname === '/api/v1/namespaces/shop/pods/api/log') {
         res.setHeader('Content-Type', 'text/plain')
         if (searchParams.get('follow') !== 'true') return res.end('previous\n')
@@ -203,6 +251,56 @@ test(
       run,
     )
     assert.deepEqual(await request('list'), [pod])
+    const params = {
+      pageSize: 1,
+      forDisplay: true,
+      fieldSelector: 'spec.nodeName=a',
+    }
+    const first = await request('list', params)
+    assert.equal(first.items.length, 1)
+    assert.equal(first.remaining, 1)
+    assert.equal(first.items[0].data, undefined)
+    assert.equal(first.items[0].metadata.managedFields, undefined)
+    assert.equal(
+      queries.get('/api/v1/namespaces/shop/pods').get('fieldSelector'),
+      params.fieldSelector,
+    )
+    const second = await request('list', {
+      ...params,
+      continueToken: first.continueToken,
+    })
+    assert.equal(second.continueToken, '')
+    assert.equal(second.items.length, 0)
+    const watch = await request('watch', {
+      resourceVersion: first.resourceVersion,
+    })
+    assert.equal(watch.resourceVersion, '4')
+    assert.equal(watch.events.length, 1)
+    assert.equal(watch.events[0].type, 'MODIFIED')
+    assert.equal(
+      queries.get('/api/v1/namespaces/shop/pods').get('resourceVersion'),
+      '1',
+    )
+    const resumed = request('watch', { resourceVersion: watch.resourceVersion })
+    watched.end(
+      JSON.stringify({
+        type: 'DELETED',
+        object: { ...pod, metadata: { ...pod.metadata, resourceVersion: '5' } },
+      }) + '\n',
+    )
+    const last = await resumed
+    assert.equal(last.events[0].type, 'DELETED')
+    assert.equal(last.reconnect, true)
+    assert.equal(
+      (await request('watch', { resourceVersion: 'old' })).reset,
+      true,
+    )
+    assert.equal(
+      (await request('metrics', { podName: 'api' }))[0].metadata.name,
+      'api',
+    )
+    await assert.rejects(request('logs', { uid: 'old-pod' }), /replaced/)
+
     assert.deepEqual(await request('get'), pod)
     assert.equal(parse(await request('yaml')).metadata.name, 'api')
     await request('events', { uid: 'pod-1' })

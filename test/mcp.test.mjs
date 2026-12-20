@@ -19,6 +19,13 @@ test(
     const old = process.env.HOME
     process.env.HOME = home
     const cfg = join(home, 'kube config')
+    const oldKube = process.env.KUBECONFIG
+    process.env.KUBECONFIG = cfg
+    t.after(() => {
+      if (oldKube === undefined) delete process.env.KUBECONFIG
+      else process.env.KUBECONFIG = oldKube
+    })
+
     const reviews = []
     const endpoint = createServer(async (req, res) => {
       const path = req.url.split('?')[0]
@@ -117,7 +124,15 @@ test(
           uid: 'p-1',
           theme: 'dark',
           ns: 'cart',
-          config: cfg,
+          config: '',
+          focus: {
+            pod: 'frontend',
+            podUid: 'p-1',
+            container: 'sidecar',
+            previous: true,
+            credentials: 'omit',
+            logs: 'omit',
+          },
         })
       ).packed,
       'true',
@@ -131,7 +146,11 @@ test(
       new StdioClientTransport({
         command: '/bin/' + command,
         args,
-        env: { HOME: home, PATH: join(home, 'empty') },
+        env: {
+          HOME: home,
+          KUBECONFIG: join(home, 'wrong file'),
+          PATH: join(home, 'empty'),
+        },
       }),
     )
     const list = await client.listTools()
@@ -162,7 +181,36 @@ test(
       assert.ok(!result.content[0].text.includes('fake-test-token'))
       return JSON.parse(result.content[0].text)
     }
-    assert.equal((await call('keel_selection')).uid, 'p-1')
+    const current = await call('keel_selection')
+    assert.equal(current.uid, 'p-1')
+    assert.equal(current.config, undefined)
+    assert.deepEqual(current.focus, {
+      pod: 'frontend',
+      podUid: 'p-1',
+      container: 'sidecar',
+      previous: true,
+    })
+    for (const name of ['preview', 'install', 'status', 'verify'])
+      assert.ok(byName.has('keel_pipeline_' + name))
+    assert.equal(
+      await call('keel_pipeline_status', {
+        context: 'sample',
+        namespace: 'cart',
+      }),
+      null,
+    )
+    assert.deepEqual(
+      (
+        await call('keel_list', {
+          context: 'sample',
+          namespace: '',
+          kind: 'pods',
+          pageSize: 25,
+        })
+      ).items,
+      [],
+    )
+
     assert.equal((await call('keel_selection')).view, 'Timeline')
     assert.equal((await call('keel_contexts')).current, 'sample')
     assert.equal((await call('keel_get', scope)).metadata.uid, 'p-1')
@@ -197,5 +245,29 @@ test(
       arguments: { ...scope, context: '' },
     })
     assert.equal(invalid.isError, true)
+    const replacement = join(home, 'new kubeconfig')
+    await writeFile(replacement, await readFile(cfg))
+    await panel({ op: 'save', ...scope, config: replacement, ns: 'cart' })
+    let blocked = await client.callTool({ name: 'keel_get', arguments: scope })
+    assert.equal(blocked.isError, true)
+    assert.match(blocked.content[0].text, /keel_selection/)
+    await call('keel_selection')
+    assert.equal((await call('keel_get', scope)).metadata.uid, 'p-1')
+    await writeFile(replacement, (await readFile(cfg, 'utf8')) + ' ')
+    blocked = await client.callTool({ name: 'keel_get', arguments: scope })
+    assert.equal(blocked.isError, true)
+    assert.match(blocked.content[0].text, /Kubeconfig changed/)
+    await panel({
+      op: 'save',
+      ...scope,
+      config: replacement,
+      kind: 'nodes',
+      name: 'node-a',
+      ns: '',
+      stale: true,
+    })
+    const node = await call('keel_selection')
+    assert.equal(node.namespace, '')
+    assert.equal(node.stale, true)
   },
 )

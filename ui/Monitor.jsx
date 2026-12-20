@@ -20,6 +20,8 @@ import {
   ShieldCheck,
   SquareStack,
 } from 'lucide-react'
+import Pipeline from './Pipeline.jsx'
+import Wave from './Wave.jsx'
 import './Monitor.css'
 
 const icons = {
@@ -35,12 +37,23 @@ const icons = {
 }
 const labels = {
   ready: 'Detected',
+  empty: 'No data',
   missing: 'Configure',
+  installed: 'No Service',
   denied: 'Access denied',
   error: 'Check connection',
 }
 
-export default function Monitor({ scope, call, notify, refresh, setBusy }) {
+export default function Monitor({
+  scope,
+  call,
+  notify,
+  refresh,
+  setBusy,
+  publish,
+}) {
+  const [pipeline, setPipeline] = useState(false)
+  const saved = useRef()
   const [catalog, load] = useState(null)
   const [busy, wait] = useState('Discovering services')
   const [selected, choose] = useState(null)
@@ -52,7 +65,24 @@ export default function Monitor({ scope, call, notify, refresh, setBusy }) {
   const focus = useRef(null)
   const alive = useRef(true)
   const lock = useRef(false)
-  const phase = plan ? 'review' : selected ? 'configure' : 'catalog'
+  const phase = pipeline
+    ? 'pipeline'
+    : plan
+      ? 'review'
+      : selected
+        ? 'configure'
+        : 'catalog'
+  useEffect(() => {
+    if (!pipeline)
+      publish?.({
+        view: 'Monitoring setup',
+        tab: phase,
+        component: selected?.id,
+        endpoint: selected?.endpoint,
+        namespace: plan?.namespace,
+        release: plan?.release,
+      })
+  }, [publish, pipeline, phase, selected, plan])
   const canInstall =
     selected?.chart &&
     selected.status === 'missing' &&
@@ -60,7 +90,7 @@ export default function Monitor({ scope, call, notify, refresh, setBusy }) {
   const missing = (c) =>
     c.chart && c.status === 'missing' && !installed.includes(c.id)
   const status = (c) =>
-    installed.includes(c.id) && c.status !== 'ready'
+    installed.includes(c.id) && !['ready', 'empty'].includes(c.status)
       ? 'Submitted'
       : !c.chart
         ? 'Built in'
@@ -79,7 +109,7 @@ export default function Monitor({ scope, call, notify, refresh, setBusy }) {
       lock.current = false
       if (alive.current) {
         wait('')
-        setBusy?.(false)
+        if (label.startsWith('Installing ')) setBusy?.(false)
       }
     }
   }
@@ -97,6 +127,7 @@ export default function Monitor({ scope, call, notify, refresh, setBusy }) {
   }, [])
   useLayoutEffect(() => {
     const el = region.current
+    if (!el) return
     el.scrollTop = phase === 'catalog' ? scroll.current : 0
     if (phase === 'catalog' && focus.current)
       el.querySelector('[data-source="' + focus.current + '"]')?.focus({
@@ -109,17 +140,22 @@ export default function Monitor({ scope, call, notify, refresh, setBusy }) {
     else choose(null)
   }
   useEffect(() => {
-    const dialog = region.current.closest('dialog')
+    const dialog = region.current?.closest('dialog')
     const handle = (e) => {
+      if (e.type === 'keydown' && (e.key !== 'Escape' || e.isComposing)) return
       if (!selected && !busy) return
       if (!selected && busy === 'Discovering services') return
       e.preventDefault()
       e.stopPropagation()
       if (!busy) back()
     }
+    dialog?.addEventListener('keydown', handle, true)
     dialog?.addEventListener('cancel', handle, true)
-    return () => dialog?.removeEventListener('cancel', handle, true)
-  }, [selected, plan, busy])
+    return () => {
+      dialog?.removeEventListener('keydown', handle, true)
+      dialog?.removeEventListener('cancel', handle, true)
+    }
+  }, [selected, plan, busy, pipeline])
   const open = (item) => {
     const el = region.current
     scroll.current = el.scrollTop
@@ -160,6 +196,16 @@ export default function Monitor({ scope, call, notify, refresh, setBusy }) {
       refresh()
       await discover()
     })
+  if (pipeline)
+    return (
+      <Pipeline
+        {...{ scope, call, notify, refresh, saved, publish }}
+        close={() => {
+          setPipeline(false)
+          reload()
+        }}
+      />
+    )
   const Icon = icons[selected?.id] || Activity
   return (
     <div className="km" aria-busy={!!busy}>
@@ -181,15 +227,41 @@ export default function Monitor({ scope, call, notify, refresh, setBusy }) {
           </span>
         ) : !selected && catalog ? (
           <span>
-            {catalog.components.filter((c) => c.status === 'ready').length}{' '}
+            {
+              catalog.components.filter((c) =>
+                ['ready', 'empty'].includes(c.status),
+              ).length
+            }{' '}
             detected
           </span>
         ) : null}
       </div>
       <div className="km-scroll" ref={region} tabIndex={-1}>
-        <div className="km-page" key={phase}>
+        <div className={'km-page' + (!selected ? ' km-list' : '')} key={phase}>
           {!selected ? (
             <>
+              <button
+                type="button"
+                aria-label="Full monitoring setup"
+                className="km-full"
+                data-source="pipeline"
+                onClick={() => {
+                  scroll.current = region.current.scrollTop
+                  focus.current = 'pipeline'
+                  setPipeline(true)
+                }}
+              >
+                <Activity size={19} />
+                <span>
+                  <strong>Full monitoring setup</strong>
+                  <small>
+                    Collect metrics, logs and traces, route alerts and check
+                    ingestion.
+                  </small>
+                </span>
+                <ArrowRight size={17} />
+              </button>
+              <div className="km-caption">Individual components</div>
               {catalog?.components.map((item) => {
                 const Glyph = icons[item.id] || Activity
                 return (
@@ -229,13 +301,14 @@ export default function Monitor({ scope, call, notify, refresh, setBusy }) {
                   </button>
                 )
               })}
-              {!catalog && (
-                <div className="km-empty">
-                  {busy
-                    ? 'Checking the cluster for existing monitoring sources…'
-                    : 'Discovery unavailable. Refresh to try again.'}
-                </div>
-              )}
+              {!catalog &&
+                (busy ? (
+                  <Wave label="Discovering services" />
+                ) : (
+                  <div className="km-empty">
+                    Discovery unavailable. Refresh to try again.
+                  </div>
+                ))}
             </>
           ) : (
             <>
@@ -315,11 +388,12 @@ export default function Monitor({ scope, call, notify, refresh, setBusy }) {
                       <b>{status(selected)}</b>
                       <span>{selected.endpoint}</span>
                       <span>{selected.detail}</span>
-                      {selected.chart && selected.status !== 'ready' && (
-                        <span>
-                          Refresh discovery before installing another release.
-                        </span>
-                      )}
+                      {selected.chart &&
+                        !['ready', 'empty'].includes(selected.status) && (
+                          <span>
+                            Refresh discovery before installing another release.
+                          </span>
+                        )}
                     </div>
                   )}
                 </>

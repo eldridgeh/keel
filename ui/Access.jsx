@@ -1,3 +1,4 @@
+import Wave from './Wave.jsx'
 import React, { useState, useMemo, useEffect } from 'react'
 import {
   ArrowRight,
@@ -395,7 +396,7 @@ export default function Access({
             ) : failed ? (
               <button onClick={() => retry(reload + 1)}>Retry</button>
             ) : !result ? (
-              <div className="empty">Reading permissions…</div>
+              <Wave label="Reading permissions" />
             ) : rules ? (
               rows.length ? (
                 <Rules rows={rows} />

@@ -12,6 +12,37 @@ export const fields = {
     type: 'string',
     enum: ['NoSchedule', 'PreferNoSchedule', 'NoExecute'],
   },
+  batchSize: {
+    type: 'integer',
+    minimum: 1,
+    maximum: 20,
+    description: 'Maximum evictions for this call. Defaults to 20.',
+  },
+  timeoutSeconds: {
+    type: 'integer',
+    minimum: 1,
+    maximum: 15,
+    description:
+      'Deadline for the whole batch, including verification. Defaults to 15 seconds.',
+  },
+  resume: {
+    type: 'object',
+    additionalProperties: false,
+    description:
+      'Pass the previous result’s resume object unchanged, with the same context, node and emptyDir choice. Only unattempted UIDs are eligible.',
+    required: ['context', 'name', 'uid', 'allowEmptyDir', 'pending'],
+    properties: {
+      context: { type: 'string' },
+      name: { type: 'string' },
+      uid: { type: 'string', minLength: 1 },
+      allowEmptyDir: { type: 'boolean' },
+      pending: {
+        type: 'array',
+        items: { type: 'string', minLength: 1 },
+        minItems: 1,
+      },
+    },
+  },
   allowEmptyDir: {
     type: 'boolean',
     description:
@@ -33,7 +64,7 @@ export const tools = [
   ],
   [
     'fleet.scheduling',
-    'Read scheduler evidence and compare a pod against each node’s constraints and resource availability. This is a snapshot, not a scheduler simulation.',
+    'Read scheduler events, preemption evidence and referenced Volcano queues. Compare requests, affinity, topology spread and storage constraints using a local snapshot. Placement remains the scheduler’s decision.',
     [...node, 'namespace'],
     ['uid'],
   ],
@@ -47,9 +78,9 @@ export const tools = [
   ],
   [
     'fleet.drain',
-    'Cordon a node and submit policy/v1 pod evictions. Reports skipped and blocked pods. Use keel_fleet_node to check termination.',
+    'Cordon and request one bounded batch of policy/v1 evictions. Continue with resume if present. Inspect blocked, unknown and remaining pods with keel_fleet_node before retrying. No forced deletes.',
     node,
-    ['uid', 'allowEmptyDir'],
+    ['uid', 'allowEmptyDir', 'batchSize', 'timeoutSeconds', 'resume'],
     true,
   ],
   [
@@ -73,14 +104,40 @@ function id(s) {
     throw Error('Invalid Kubernetes object name.')
   return s
 }
-async function list(a, path, fieldSelector) {
+// A credential helper can outlive an HTTP timeout. Race the full call, and
+// propagate the same signal through authentication and the transport.
+function deadline(input, ms) {
+  const limit = AbortSignal.timeout(ms)
+  return input.signal instanceof AbortSignal
+    ? AbortSignal.any([input.signal, limit])
+    : limit
+}
+async function request(a, path, options = {}) {
+  const signal = a.signal
+  if (!signal) return api(a, path, options)
+  signal.throwIfAborted()
+  let interrupted
+  const stop = new Promise((_, reject) => {
+    interrupted = () => reject(signal.reason)
+    signal.addEventListener('abort', interrupted, { once: true })
+  })
+  try {
+    return await Promise.race([api(a, path, { ...options, signal }), stop])
+  } finally {
+    signal.removeEventListener('abort', interrupted)
+  }
+}
+async function list(a, path, fieldSelector, project) {
   const result = []
   const query = new URLSearchParams({ limit: '500' })
   if (fieldSelector) query.set('fieldSelector', fieldSelector)
   do {
-    const page = await api(a, path + '?' + query)
+    const page = await request(a, path + '?' + query)
     if (!Array.isArray(page?.items)) throw Error('Expected a Kubernetes list.')
-    result.push(...page.items)
+    for (const item of page.items) {
+      const value = project ? project(item) : item
+      if (value) result.push(value)
+    }
     if (!page.metadata?.continue) return result
     query.set('continue', page.metadata.continue)
   } while (true)
@@ -96,10 +153,13 @@ function checkUid(a, obj) {
     )
   return obj
 }
-const getNode = async (a) => checkUid(a, await api(a, nodePath(a)))
-const podsOn = async (a) =>
-  (await list(a, podsPath, 'spec.nodeName=' + id(a.name))).filter(
-    (p) => p.spec.nodeName === a.name,
+const getNode = async (a) => checkUid(a, await request(a, nodePath(a)))
+const podsOn = (a, project) =>
+  list(
+    a,
+    podsPath,
+    'spec.nodeName=' + id(a.name),
+    (p) => p.spec.nodeName === a.name && project(p),
   )
 const nameOf = (o) => o.metadata.name
 const active = (p) => !['Failed', 'Succeeded'].includes(p.status?.phase)
@@ -168,7 +228,7 @@ function requests(p) {
 function eviction(p, allowEmptyDir) {
   if (!active(p)) return 'Finished'
   if (p.metadata.deletionTimestamp) return 'Terminating'
-  if (p.metadata.annotations?.['kubernetes.io/config.mirror'])
+  if (p.metadata.annotations?.['kubernetes.io/config.mirror'] != null)
     return 'Static pod'
   const owner = p.metadata.ownerReferences?.find((o) => o.controller)
   if (owner?.kind === 'DaemonSet') return 'DaemonSet'
@@ -205,12 +265,12 @@ function podRow(p) {
 function indexPods(pods) {
   const map = new Map()
   for (const p of pods || []) {
-    const name = p.spec.nodeName
-    if (!name || !active(p)) continue
+    const name = p.node
+    if (!name || ['Failed', 'Succeeded'].includes(p.state)) continue
     if (!map.has(name)) map.set(name, { pods: 0, cpu: 0, memory: 0 })
     const total = map.get(name)
     total.pods++
-    add(total, requests(p))
+    add(total, p.requests)
   }
   return map
 }
@@ -248,8 +308,12 @@ function optional(warnings, title, promise) {
 async function summary(a) {
   const warnings = []
   const [nodes, pods, metrics, version] = await Promise.all([
-    list(a, nodesPath),
-    optional(warnings, 'Pod list unavailable', list(a, podsPath)),
+    list(a, nodesPath, null, compactNode),
+    optional(
+      warnings,
+      'Pod list unavailable',
+      list(a, podsPath, 'status.phase!=Succeeded', podRow),
+    ),
     optional(warnings, 'Node usage unavailable', list(a, metricsPath)),
     optional(warnings, 'Version unavailable', api(a, '/version')),
   ])
@@ -268,10 +332,9 @@ async function summary(a) {
   const problems = []
   let pending = 0
   for (const p of pods || []) {
-    if (p.status?.phase === 'Succeeded' || p.metadata.deletionTimestamp)
-      continue
-    if (p.status?.phase === 'Pending') pending++
-    if (podReason(p) !== 'Running') problems.push(podRow(p))
+    if (p.state === 'Succeeded' || p.reason === 'Terminating') continue
+    if (p.state === 'Pending') pending++
+    if (p.reason !== 'Running') problems.push(p)
   }
   const totals = {}
   for (const key of ['capacity', 'allocatable', 'usage', 'requested']) {
@@ -286,7 +349,9 @@ async function summary(a) {
     totals,
     problems,
     warnings,
-    active: pods?.filter(active).length ?? null,
+    active:
+      pods?.filter((p) => !['Failed', 'Succeeded'].includes(p.state)).length ??
+      null,
     pending: pods ? pending : null,
     sampledAt: new Date().toISOString(),
   }
@@ -295,7 +360,7 @@ async function detail(a) {
   const warnings = []
   const [n, pods, metric] = await Promise.all([
     getNode(a),
-    optional(warnings, 'Assigned pods unavailable', podsOn(a)),
+    optional(warnings, 'Assigned pods unavailable', podsOn(a, podRow)),
     optional(
       warnings,
       'Usage unavailable',
@@ -309,11 +374,18 @@ async function detail(a) {
     info: n.status?.nodeInfo || {},
     labels: n.metadata.labels || {},
     taints: n.spec?.taints || [],
-    pods: pods?.map(podRow) ?? null,
+    pods,
     sampledAt: new Date().toISOString(),
   }
 }
 
+function compareInteger(value, operator, other) {
+  const valid = (v) => typeof v === 'string' && /^[-+]?\d+$/.test(v)
+  if (!valid(value) || !valid(other)) return false
+  return operator === 'Gt'
+    ? BigInt(value) > BigInt(other)
+    : BigInt(value) < BigInt(other)
+}
 function expression(labels, { key, operator, values = [] }) {
   const has = Object.hasOwn(labels, key)
   const value = labels[key]
@@ -327,9 +399,8 @@ function expression(labels, { key, operator, values = [] }) {
     case 'DoesNotExist':
       return !has
     case 'Gt':
-      return has && Number(value) > Number(values[0])
     case 'Lt':
-      return has && Number(value) < Number(values[0])
+      return has && compareInteger(value, operator, values[0])
     default:
       return false
   }
@@ -347,9 +418,8 @@ function tolerates(tolerations, taint) {
       case 'Equal':
         return (taint.value || '') === (t.value || '')
       case 'Gt':
-        return Number(taint.value) > Number(t.value)
       case 'Lt':
-        return Number(taint.value) < Number(t.value)
+        return compareInteger(taint.value, t.operator, t.value)
       default:
         return false
     }
@@ -364,62 +434,202 @@ function nodeTerm(term, n) {
     matchFields.every((e) => expression({ 'metadata.name': nameOf(n) }, e))
   )
 }
-function matchesPeer(term, pod, other) {
-  const namespaces = term.namespaces?.length
-    ? term.namespaces
-    : [pod.metadata.namespace]
-  if (!namespaces.includes(other.metadata.namespace)) return false
-  const selector = term.labelSelector
-  if (!selector) return false
-  const labels = other.metadata.labels || {}
+function selectorMatches(selector, labels = {}) {
   return (
+    !!selector &&
     Object.entries(selector.matchLabels || {}).every(
       ([k, v]) => labels[k] === v,
-    ) && (selector.matchExpressions || []).every((e) => expression(labels, e))
+    ) &&
+    (selector.matchExpressions || []).every((e) => expression(labels, e))
   )
 }
-function peerChecks(pod, nodes, pods, warnings) {
-  const checks = []
-  const byName = new Map(nodes.map((n) => [nameOf(n), n]))
-  for (const kind of ['podAffinity', 'podAntiAffinity']) {
-    for (const term of pod.spec.affinity?.[kind]?.[required] || []) {
-      if (
-        !pods ||
-        term.namespaceSelector ||
-        term.matchLabelKeys ||
-        term.mismatchLabelKeys
-      ) {
-        warnings.push(
-          'Cannot resolve all ' + kind + ' terms with this snapshot.',
+function matchesLabels(term, owner, other) {
+  const source = owner.metadata.labels || {}
+  const target = other.metadata.labels || {}
+  return (
+    selectorMatches(term.labelSelector, target) &&
+    (term.matchLabelKeys || []).every(
+      (k) => !Object.hasOwn(source, k) || source[k] === target[k],
+    ) &&
+    (term.mismatchLabelKeys || []).every(
+      (k) => !Object.hasOwn(source, k) || source[k] !== target[k],
+    )
+  )
+}
+
+const affinityTerms = (p, kind) => p.spec.affinity?.[kind]?.[required] || []
+async function peerChecks(a, pod, nodes, pods, warnings) {
+  if (!pods) return []
+  const affinity = affinityTerms(pod, 'podAffinity')
+  const anti = affinityTerms(pod, 'podAntiAffinity')
+  const byName = new Map(nodes.map((n) => [nameOf(n), n.metadata.labels || {}]))
+  const needsNamespace = (t) =>
+    t.namespaceSelector &&
+    (t.namespaceSelector.matchExpressions?.length ||
+      Object.keys(t.namespaceSelector.matchLabels || {}).length)
+  let ns
+  if (
+    [...affinity, ...anti].some(needsNamespace) ||
+    pods.some((p) => affinityTerms(p, 'podAntiAffinity').some(needsNamespace))
+  ) {
+    const entries = await optional(
+      warnings,
+      'Namespace labels unavailable for affinity',
+      list(a, '/api/v1/namespaces', null, (n) => [
+        nameOf(n),
+        n.metadata.labels || {},
+      ]),
+    )
+    ns = new Map(entries || [])
+  }
+  const matches = (term, owner, other) => {
+    if (!matchesLabels(term, owner, other)) return false
+    const name = other.metadata.namespace
+    if (term.namespaces?.includes(name)) return true
+    if (!term.namespaceSelector)
+      return !term.namespaces?.length && owner.metadata.namespace === name
+    if (needsNamespace(term) && !ns?.has(name)) return null
+    return selectorMatches(term.namespaceSelector, ns?.get(name))
+  }
+  const domains = affinity.map(() => new Set())
+  const excluded = new Map()
+  let incomplete = false
+  function exclude(term, labels, reason) {
+    const key = term.topologyKey
+    if (!Object.hasOwn(labels, key)) return
+    if (!excluded.has(key)) excluded.set(key, new Map())
+    const values = excluded.get(key)
+    if (!values.has(labels[key])) values.set(labels[key], reason)
+  }
+  for (const p of pods) {
+    const labels = byName.get(p.node)
+    if (!labels) continue
+    if (affinity.length) {
+      // The same existing peer must satisfy all required affinity selectors.
+      const tests = affinity.map((t) => matches(t, pod, p))
+      if (tests.includes(null)) incomplete = true
+      if (tests.every(Boolean))
+        affinity.forEach(({ topologyKey: key }, i) => {
+          if (Object.hasOwn(labels, key)) domains[i].add(labels[key])
+        })
+    }
+    for (const term of anti) {
+      const match = matches(term, pod, p)
+      if (match == null) incomplete = true
+      if (match) exclude(term, labels, 'Required pod anti-affinity')
+    }
+    for (const term of affinityTerms(p, 'podAntiAffinity')) {
+      const match = matches(term, p, pod)
+      if (match == null) incomplete = true
+      if (match)
+        exclude(
+          term,
+          labels,
+          'Required anti-affinity on ' + p.metadata.namespace + '/' + nameOf(p),
         )
-        continue
-      }
-      const key = term.topologyKey
-      const domains = new Set()
-      for (const p of pods) {
-        if (
-          !active(p) ||
-          p.metadata.uid === pod.metadata.uid ||
-          !matchesPeer(term, pod, p)
-        )
-          continue
-        const value = byName.get(p.spec.nodeName)?.metadata.labels?.[key]
-        if (value !== undefined) domains.add(value)
-      }
-      const self = !domains.size && matchesPeer(term, pod, pod)
-      checks.push((labels) => {
-        const here =
-          labels[key] !== undefined &&
-          (domains.has(labels[key]) || (kind === 'podAffinity' && self))
-        if (here !== (kind === 'podAffinity'))
-          return kind + ' unmet at ' + key + ' = ' + (labels[key] ?? 'missing')
-      })
     }
   }
+  const self = affinity.map((t) => matches(t, pod, pod))
+  if (self.includes(null)) incomplete = true
+  const first = domains.every((set) => !set.size) && self.every(Boolean)
+  if (incomplete)
+    warnings.push(
+      'Some affinity terms could not be checked against namespace labels.',
+    )
+  const checks = []
+  if (!incomplete)
+    affinity.forEach(({ topologyKey: key }, i) => {
+      checks.push((labels) => {
+        if (
+          !Object.hasOwn(labels, key) ||
+          (!first && !domains[i].has(labels[key]))
+        )
+          return (
+            'Required pod affinity unmet at ' +
+            key +
+            ' = ' +
+            (labels[key] ?? 'missing')
+          )
+      })
+    })
+  for (const [key, values] of excluded)
+    checks.push((labels) => {
+      const reason = values.get(labels[key])
+      if (reason) return reason + ' · ' + key + '=' + labels[key]
+    })
   return checks
 }
 
-function fit(n, alloc, pod, demand, checks) {
+function spreadChecks(pod, nodes, pods) {
+  const spec = pod.spec
+  const hard = (spec.topologySpreadConstraints || []).filter(
+    (c) => c.whenUnsatisfiable === 'DoNotSchedule',
+  )
+  if (!hard.length || !pods) return []
+  const allKeys = nodes.filter((n) =>
+    hard.every((c) => n.metadata.labels?.[c.topologyKey] !== undefined),
+  )
+  return hard.map((c) => {
+    const key = c.topologyKey
+    const domains = new Map(),
+      counts = new Map()
+    const terms = spec.affinity?.nodeAffinity?.[required]?.nodeSelectorTerms
+    for (const n of allKeys) {
+      const labels = n.metadata.labels
+      if (
+        c.nodeAffinityPolicy !== 'Ignore' &&
+        (!Object.entries(spec.nodeSelector || {}).every(
+          ([k, v]) => labels[k] === v,
+        ) ||
+          (terms && !terms.some((t) => nodeTerm(t, n))))
+      )
+        continue
+      if (
+        c.nodeTaintsPolicy === 'Honor' &&
+        (n.spec?.taints || []).some(
+          (t) =>
+            t.effect !== 'PreferNoSchedule' &&
+            !tolerates(spec.tolerations || [], t),
+        )
+      )
+        continue
+      domains.set(nameOf(n), labels[key])
+      counts.set(labels[key], 0)
+    }
+    for (const p of pods) {
+      if (
+        p.metadata.namespace !== pod.metadata.namespace ||
+        p.metadata.deletionTimestamp ||
+        !matchesLabels(c, pod, p)
+      )
+        continue
+      const domain = domains.get(p.node)
+      if (domain !== undefined) counts.set(domain, counts.get(domain) + 1)
+    }
+    const min =
+      counts.size < (c.minDomains || 1) ? 0 : Math.min(...counts.values())
+    const own = matchesLabels(c, pod, pod) ? 1 : 0
+    return (labels, n) => {
+      if (labels[key] === undefined)
+        return 'Missing topology spread label ' + key
+      if (!domains.has(nameOf(n))) return
+      const skew = counts.get(labels[key]) + own - min
+      if (skew > c.maxSkew)
+        return (
+          'Topology spread · ' +
+          key +
+          '=' +
+          labels[key] +
+          ' · skew ' +
+          skew +
+          ' exceeds ' +
+          c.maxSkew
+        )
+    }
+  })
+}
+
+function fit(n, alloc, pod, demand, checks, incomplete) {
   const row = describeNode(n, alloc)
   const { name, requested, allocatable } = row
   const { spec } = pod,
@@ -456,7 +666,7 @@ function fit(n, alloc, pod, demand, checks) {
     )
   }
   for (const check of checks) {
-    const reason = check(labels)
+    const reason = check(labels, n, notes)
     if (reason) blockers.push(reason)
   }
   for (const t of n.spec?.taints || []) {
@@ -467,8 +677,13 @@ function fit(n, alloc, pod, demand, checks) {
     )
   }
   const available = {}
+  if (!n.status?.allocatable) notes.push('Allocatable resources unknown')
   for (const [key, amount] of Object.entries(demand)) {
-    if (!requested) continue
+    if (!requested || !n.status?.allocatable) continue
+    if (allocatable[key] == null && ['cpu', 'memory', 'pods'].includes(key)) {
+      notes.push('Unknown allocatable ' + key)
+      continue
+    }
     const spare = (allocatable[key] ?? 0) - (requested[key] || 0)
     available[key] = spare
     if (amount > 0 && spare + 1e-9 < amount)
@@ -479,71 +694,361 @@ function fit(n, alloc, pod, demand, checks) {
     uid: row.uid,
     blockers,
     notes,
-    available: requested ? available : null,
+    available: requested && n.status?.allocatable ? available : null,
+    assessment: blockers.length
+      ? 'conflict'
+      : incomplete || notes.length || !requested
+        ? 'unknown'
+        : 'no-conflict',
   }
 }
 
-async function scheduling(a) {
+async function storageChecks(a, pod, warnings) {
+  const names = new Set()
+  for (const v of pod.spec.volumes || []) {
+    if (v.persistentVolumeClaim) names.add(v.persistentVolumeClaim.claimName)
+    if (v.ephemeral) names.add(nameOf(pod) + '-' + v.name)
+  }
+  const claims = [],
+    checks = [],
+    classes = new Map()
+  const queue = Array.from(names)
+  async function inspect() {
+    while (queue.length) {
+      const name = queue.shift()
+      const row = { name }
+      claims.push(row)
+      try {
+        const pvc = await request(
+          a,
+          '/api/v1/namespaces/' +
+            id(a.namespace) +
+            '/persistentvolumeclaims/' +
+            id(name),
+        )
+        row.uid = pvc.metadata.uid
+        row.phase = pvc.status?.phase
+        row.storageClass = pvc.spec.storageClassName
+        row.volume = pvc.spec.volumeName
+        row.selectedNode =
+          pvc.metadata.annotations?.['volume.kubernetes.io/selected-node']
+        if (pvc.metadata.deletionTimestamp || row.phase === 'Lost') {
+          row.issue = pvc.metadata.deletionTimestamp
+            ? 'Claim is terminating'
+            : 'Claim has lost its volume'
+          continue
+        }
+        if (row.volume) {
+          const pv = await request(
+            a,
+            '/api/v1/persistentvolumes/' + id(row.volume),
+          )
+          const bound = pv.spec.claimRef
+          if (
+            (bound?.uid && bound.uid !== row.uid) ||
+            (bound && (bound.name !== name || bound.namespace !== a.namespace))
+          ) {
+            row.issue = 'Volume refers to a different claim'
+            continue
+          }
+          if (
+            row.phase !== 'Bound' ||
+            !bound?.uid ||
+            pv.metadata?.deletionTimestamp
+          )
+            row.issue = 'Binding is incomplete or the volume is terminating'
+          row.nodeAffinity = pv.spec.nodeAffinity?.required
+          const terms = row.nodeAffinity?.nodeSelectorTerms
+          if (terms)
+            checks.push((labels, n) => {
+              if (!terms.some((t) => nodeTerm(t, n)))
+                return (
+                  'PV ' + row.volume + ' node affinity mismatch · PVC ' + name
+                )
+            })
+          continue
+        }
+        if (row.storageClass) {
+          if (!classes.has(row.storageClass))
+            classes.set(
+              row.storageClass,
+              request(
+                a,
+                '/apis/storage.k8s.io/v1/storageclasses/' +
+                  id(row.storageClass),
+              ),
+            )
+          const storage = await classes.get(row.storageClass)
+          row.bindingMode = storage.volumeBindingMode || 'Immediate'
+          row.allowedTopologies = storage.allowedTopologies
+        }
+        if (row.bindingMode !== 'WaitForFirstConsumer') {
+          row.issue = 'Unbound claim requires binding before placement'
+          continue
+        }
+        row.issue = 'Waiting for volume selection or provisioning'
+        // A pre-existing PV can still bind outside dynamic provisioning topology.
+        checks.push((labels, n, notes) => {
+          if (row.selectedNode && row.selectedNode !== nameOf(n))
+            notes.push(
+              'PVC ' +
+                name +
+                ' selected ' +
+                row.selectedNode +
+                ' for provisioning',
+            )
+          if (
+            row.allowedTopologies?.length &&
+            !row.allowedTopologies.some(
+              (t) =>
+                t.matchLabelExpressions?.length &&
+                t.matchLabelExpressions.every((e) =>
+                  e.values.includes(labels[e.key]),
+                ),
+            )
+          )
+            notes.push('PVC ' + name + ' outside dynamic provisioning topology')
+        })
+      } catch (e) {
+        row.issue = 'Could not verify binding'
+        warnings.push('PVC ' + name + ' · ' + e.message)
+      }
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(4, queue.length) }, inspect))
+  return { claims, checks }
+}
+
+function eventRow(e, object) {
+  return {
+    object,
+    reason: e.reason,
+    message: e.message,
+    reporter:
+      e.reportingController || e.reportingComponent || e.source?.component,
+    time:
+      e.series?.lastObservedTime ||
+      e.lastTimestamp ||
+      e.eventTime ||
+      e.metadata?.creationTimestamp,
+  }
+}
+async function relatedEvents(a, kind, obj, warnings) {
+  const { name, namespace, uid } = obj.metadata
+  if (!uid) return []
+  const path = namespace ? '/api/v1/namespaces/' + id(namespace) : '/api/v1'
+  return (
+    (await optional(
+      warnings,
+      kind + ' events unavailable',
+      list(
+        a,
+        path + '/events',
+        'involvedObject.uid=' + uid,
+        (e) =>
+          (!e.involvedObject?.uid || e.involvedObject.uid === uid) &&
+          eventRow(e, kind + '/' + name),
+      ),
+    )) || []
+  )
+}
+
+async function volcanoEvidence(a, pod, warnings) {
+  const annotations = pod.metadata.annotations || {}
+  const groupName =
+    annotations['scheduling.k8s.io/group-name'] ||
+    annotations['scheduling.volcano.sh/group-name']
+  const queueName = annotations['scheduling.volcano.sh/queue-name']
+  if (
+    !/volcano/i.test(pod.spec.schedulerName) &&
+    !queueName &&
+    !annotations['scheduling.volcano.sh/group-name']
+  )
+    return
+  const root = '/apis/scheduling.volcano.sh/v1beta1'
+  const namespaced = root + '/namespaces/' + id(a.namespace)
+  const result = { events: [] }
+  async function inspect(kind, path, name) {
+    try {
+      const obj = await request(a, path + '/' + id(name))
+      result.events.push(...(await relatedEvents(a, kind, obj, warnings)))
+      return obj
+    } catch (e) {
+      warnings.push(kind + ' ' + name + ' unavailable · ' + e.message)
+    }
+  }
+  let queue = queueName
+  if (groupName) {
+    const group = await inspect(
+      'PodGroup',
+      namespaced + '/podgroups',
+      groupName,
+    )
+    const status = group?.status
+    result.podGroup = {
+      name: groupName,
+      phase: status?.phase,
+      minMember: group?.spec?.minMember,
+      running: status?.running,
+      conditions: status?.conditions?.map(
+        ({ type, status, reason, message }) => ({
+          type,
+          status,
+          reason,
+          message,
+        }),
+      ),
+    }
+    queue = group?.spec?.queue || queue
+  }
+  if (queue) {
+    const local = queue.startsWith('namespace/')
+    const obj = local
+      ? await inspect(
+          'NamespaceQueue',
+          namespaced + '/namespacequeues',
+          queue.slice(10),
+        )
+      : await inspect('Queue', root + '/queues', queue)
+    const status = obj?.status
+    result.queue = {
+      name: queue,
+      state: status?.state,
+      pending: status?.pending,
+      running: status?.running,
+      allocated: status?.allocated,
+      capability: obj?.spec?.capability,
+    }
+  } else warnings.push('No Volcano queue reference found for this pod.')
+  return result
+}
+
+function compactNode(n) {
+  const { labels, name, uid } = n.metadata
+  const { capacity, allocatable, conditions, nodeInfo } = n.status || {}
+  return {
+    metadata: { labels, name, uid },
+    spec: n.spec,
+    status: { capacity, allocatable, conditions, nodeInfo },
+  }
+}
+function assignedPeer(p) {
+  if (!active(p) || !p.spec.nodeName) return
+  const { labels, deletionTimestamp } = p.metadata
+  return {
+    metadata: { ...ref(p), labels, deletionTimestamp },
+    node: p.spec.nodeName,
+    spec: { affinity: { podAntiAffinity: p.spec.affinity?.podAntiAffinity } },
+    requests: requests(p),
+  }
+}
+
+async function scheduling(input) {
+  const a = { ...input, signal: deadline(input, 30000) }
   const ns = '/api/v1/namespaces/' + id(a.namespace)
-  const pod = checkUid(a, await api(a, ns + '/pods/' + id(a.name)))
+  const pod = checkUid(a, await request(a, ns + '/pods/' + id(a.name)))
   const warnings = []
-  const [nodes, pods, events] = await Promise.all([
-    list(a, nodesPath),
-    optional(warnings, 'Pod requests unavailable', list(a, podsPath)),
+  const scheduler = pod.spec.schedulerName || 'default-scheduler'
+  const [nodes, pods, events, storage, volcano] = await Promise.all([
     optional(
       warnings,
-      'Events unavailable',
-      list(a, ns + '/events', 'involvedObject.uid=' + pod.metadata.uid),
+      'Node list unavailable',
+      list(a, nodesPath, null, compactNode),
     ),
+    optional(
+      warnings,
+      'Assigned pods unavailable',
+      list(
+        a,
+        podsPath,
+        'spec.nodeName!=,status.phase!=Succeeded,status.phase!=Failed',
+        (p) => p.metadata.uid !== pod.metadata.uid && assignedPeer(p),
+      ),
+    ),
+    relatedEvents(a, 'Pod', pod, warnings),
+    storageChecks(a, pod, warnings),
+    volcanoEvidence(a, pod, warnings),
   ])
   const demand = { cpu: 0, memory: 0, ...requests(pod), pods: 1 }
-  const alloc =
-    pods && indexPods(pods.filter((p) => p.metadata.uid !== pod.metadata.uid))
-  const checks = peerChecks(pod, nodes, pods, warnings)
+  const alloc = pods && indexPods(pods)
+  const checks = [
+    ...(await peerChecks(a, pod, nodes || [], pods, warnings)),
+    ...spreadChecks(pod, nodes || [], pods),
+    ...storage.checks,
+  ]
   const gates = pod.spec.schedulingGates?.map((g) => g.name) ?? []
   const scheduled = condition(pod, 'PodScheduled')
-  const evidence = (events || [])
-    .filter((e) => /Scheduling|Scheduled/.test(e.reason))
-    .map((e) => ({
-      reason: e.reason,
-      message: e.message,
-      time:
-        e.series?.lastObservedTime ||
-        e.lastTimestamp ||
-        e.eventTime ||
-        e.metadata?.creationTimestamp,
-    }))
+  const evidence = [
+    ...events.filter(
+      (e) =>
+        e.reporter === scheduler ||
+        /schedul|preempt|nominat|podgroup|queue|gang|volum|mount|attach|bind/i.test(
+          e.reason,
+        ),
+    ),
+    ...(volcano?.events || []),
+  ]
     .sort((x, y) => Date.parse(y.time) - Date.parse(x.time))
-    .slice(0, 5)
-  const { nodeSelector, affinity, tolerations, topologySpreadConstraints } =
-    pod.spec
-  const constraints = {
+    .slice(0, 20)
+  const {
     nodeSelector,
     affinity,
     tolerations,
     topologySpreadConstraints,
-  }
+    priority,
+    priorityClassName,
+    preemptionPolicy,
+  } = pod.spec
+  if (pod.spec.resourceClaims?.length)
+    warnings.push(
+      'Dynamic resource allocations require scheduler and driver checks.',
+    )
+  const incomplete = !!(
+    warnings.length ||
+    scheduler !== 'default-scheduler' ||
+    gates.length ||
+    storage.claims.some((c) => c.issue)
+  )
   return {
     ...ref(pod),
-    scheduler: pod.spec.schedulerName || 'default-scheduler',
+    scheduler,
     assigned: pod.spec.nodeName,
     state: pod.status?.phase,
     reason: scheduled?.reason,
     message: scheduled?.message,
+    podGroup: volcano?.podGroup,
+    queue: volcano?.queue,
+    claims: storage.claims,
+    preemption: {
+      priority,
+      priorityClassName,
+      policy: preemptionPolicy,
+      nominatedNode: pod.status?.nominatedNodeName,
+      reported:
+        evidence.some((e) => /preempt/i.test(e.reason + ' ' + e.message)) ||
+        /preempt/i.test(scheduled?.message),
+    },
     evidence,
     gates,
     demand,
-    constraints,
-    nodes: nodes.map((n) => fit(n, alloc, pod, demand, checks)),
+    constraints: {
+      nodeSelector,
+      affinity,
+      tolerations,
+      topologySpreadConstraints,
+    },
+    nodes: (nodes || []).map((n) =>
+      fit(n, alloc, pod, demand, checks, incomplete),
+    ),
     warnings,
     sampledAt: new Date().toISOString(),
     scope:
-      'Checks node selectors, required affinity, taints and requested resources. Storage binding, topology spread, reverse anti-affinity, preemption and scheduler plugins can change placement.',
+      'Local checks compare requests, selectors, required affinity, taints, hard spread rules and volume constraints. Scheduler plugins, provisioning and preemption can change placement.',
   }
 }
 
 async function patchNode(a, n, change) {
-  return api(a, nodePath(a), {
+  return request(a, nodePath(a), {
     method: 'PATCH',
     headers: { 'Content-Type': 'application/merge-patch+json' },
     body: {
@@ -593,69 +1098,183 @@ async function edit(a) {
   }
 }
 
-async function drain(a) {
+function drainScope(a) {
+  const { resume, batchSize = 20, timeoutSeconds = 15 } = a
+  if (
+    !Number.isInteger(batchSize) ||
+    batchSize < 1 ||
+    batchSize > 20 ||
+    !Number.isInteger(timeoutSeconds) ||
+    timeoutSeconds < 1 ||
+    timeoutSeconds > 15
+  )
+    throw Error('Choose 1–20 pods and a deadline of 1–15 seconds.')
+  const scope = {
+    context: a.context,
+    name: a.name,
+    allowEmptyDir: a.allowEmptyDir === true,
+  }
+  if (
+    resume != null &&
+    (Object.keys(scope).some((k) => resume[k] !== scope[k]) ||
+      !resume.uid ||
+      (a.uid && resume.uid !== a.uid) ||
+      !Array.isArray(resume.pending) ||
+      !resume.pending.length ||
+      resume.pending.some((v) => typeof v !== 'string' || !v))
+  )
+    throw Error(
+      'Resume requires the same context, node, UID and emptyDir choice.',
+    )
+  return { scope, batchSize, timeoutMs: timeoutSeconds * 1000 }
+}
+
+async function evict(a, pod, result) {
+  const { name, namespace, uid } = pod
+  try {
+    await request(
+      a,
+      '/api/v1/namespaces/' + id(namespace) + '/pods/' + id(name) + '/eviction',
+      {
+        method: 'POST',
+        body: {
+          apiVersion: 'policy/v1',
+          kind: 'Eviction',
+          metadata: { name, namespace },
+          deleteOptions: { preconditions: { uid } },
+        },
+      },
+    )
+    result.accepted.push(pod)
+  } catch (e) {
+    // The API might have committed a write even if the response was lost.
+    const refused =
+      e.statusCode >= 400 && e.statusCode < 500 && e.statusCode !== 408
+    result[refused ? 'blocked' : 'unknown'].push({
+      ...pod,
+      reason: a.signal.aborted
+        ? 'Request interrupted. Verify this UID before retrying.'
+        : e.message,
+      statusCode: e.statusCode,
+    })
+  }
+}
+
+async function drain(input) {
+  const { scope, batchSize, timeoutMs } = drainScope(input)
+  const end = performance.now() + timeoutMs
+  const writeEnd = end - timeoutMs * 0.2
+  const verify = { ...input, signal: deadline(input, timeoutMs) }
+  const a = {
+    ...input,
+    uid: input.resume?.uid || input.uid,
+    signal: deadline(input, Math.floor(timeoutMs * 0.8)),
+  }
   const n = await getNode(a)
-  if (!n.spec?.unschedulable)
-    await patchNode(a, n, { spec: { unschedulable: true } })
+  const uid = n.metadata.uid
+  if (!uid || !n.metadata.resourceVersion)
+    throw Error('Missing node UID or resource version.')
+  if (a.resume && !n.spec?.unschedulable)
+    throw Error('Node was uncordoned. Review it before starting a new drain.')
   const result = {
     name: a.name,
-    cordoned: true,
+    uid,
+    cordoned: !!n.spec?.unschedulable,
     accepted: [],
     blocked: [],
+    unknown: [],
     skipped: [],
     remaining: null,
+    resume: a.resume || null,
+    partial: true,
   }
-  let pods
-  try {
-    pods = await podsOn(a)
-  } catch (e) {
-    throw Error('Node cordoned. Cannot list pods. ' + e.message)
-  }
-  for (const p of pods) {
-    const skip = eviction(p, a.allowEmptyDir === true)
-    if (skip) {
-      result.skipped.push({ ...ref(p), reason: skip })
-      continue
-    }
-    const { name, uid, namespace } = ref(p)
+  if (!result.cordoned) {
     try {
-      if (!uid) throw Error('Missing pod UID.')
-      await api(
-        a,
-        '/api/v1/namespaces/' +
-          id(namespace) +
-          '/pods/' +
-          id(name) +
-          '/eviction',
-        {
-          method: 'POST',
-          body: {
-            apiVersion: 'policy/v1',
-            kind: 'Eviction',
-            metadata: { name, namespace },
-            deleteOptions: { preconditions: { uid } },
-          },
-        },
-      )
-      result.accepted.push(ref(p))
+      if (performance.now() >= writeEnd) throw Error('Deadline reached.')
+      const updated = await patchNode(a, n, { spec: { unschedulable: true } })
+      if (updated?.metadata?.uid !== uid || !updated.spec?.unschedulable)
+        throw Error('Cordon was not confirmed by the API.')
+      result.cordoned = true
     } catch (e) {
-      result.blocked.push({
-        ...ref(p),
-        reason: e.message,
-        statusCode: e.statusCode,
-      })
+      result.cordoned = null
+      result.warning =
+        'Cordon unconfirmed. No evictions requested. ' + e.message
+      return result
     }
   }
+  const pending = a.resume && new Set(a.resume.pending)
+  const eligible = []
   try {
-    result.remaining = (await podsOn(a))
-      .filter(
-        (p) =>
-          !['DaemonSet', 'Static pod', 'Finished'].includes(eviction(p, false)),
-      )
-      .map(ref)
+    const candidates = await podsOn(a, (p) => ({
+      item: ref(p),
+      reason:
+        eviction(p, scope.allowEmptyDir) ||
+        (!p.metadata.uid && 'Missing pod UID'),
+    }))
+    for (const { item, reason } of candidates) {
+      if (pending && !pending.delete(item.uid)) continue
+      if (reason) result.skipped.push({ ...item, reason })
+      else eligible.push(item)
+    }
+    if (pending?.size) result.noLongerAssigned = [...pending]
+    if (eligible.length) {
+      const current = await getNode({ ...a, uid })
+      if (!current.spec?.unschedulable) {
+        result.cordoned = false
+        result.warning = 'Node was uncordoned. No evictions requested.'
+        return result
+      }
+    }
   } catch (e) {
-    result.warning = 'Could not verify remaining pods. ' + e.message
+    result.warning =
+      'Could not verify node and assigned pods. No evictions requested. ' +
+      e.message
+    return result
   }
+  // No background job. Every call settles at most four in-flight writes at a
+  // time, and new Pods never join a resumed drain via a reused name.
+  let next = 0
+  async function worker() {
+    while (
+      next < Math.min(eligible.length, batchSize) &&
+      !a.signal.aborted &&
+      performance.now() < writeEnd
+    )
+      await evict(a, eligible[next++], result)
+  }
+  await Promise.all(Array.from({ length: 4 }, worker))
+  result.resume =
+    next < eligible.length
+      ? { ...scope, uid, pending: eligible.slice(next).map((p) => p.uid) }
+      : null
+  const warnings = []
+  if (input.signal?.aborted)
+    warnings.push('Batch cancelled. No further evictions will be sent.')
+  else if (a.signal.aborted || performance.now() >= writeEnd)
+    warnings.push('Batch deadline reached. No further evictions will be sent.')
+  if (result.unknown.length)
+    warnings.push(
+      'Verify uncertain requests against the cluster before retrying.',
+    )
+  try {
+    if (performance.now() >= end) throw Error('Deadline reached.')
+    result.remaining = await podsOn(
+      verify,
+      (p) =>
+        !['DaemonSet', 'Static pod', 'Finished'].includes(eviction(p, false)) &&
+        ref(p),
+    )
+  } catch (e) {
+    warnings.push('Could not verify remaining pods. ' + e.message)
+  }
+  if (warnings.length) result.warning = warnings.join(' ')
+  result.partial = !!(
+    result.resume ||
+    result.unknown.length ||
+    result.blocked.length ||
+    result.remaining === null ||
+    result.remaining.length
+  )
   return result
 }
 

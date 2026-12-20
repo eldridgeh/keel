@@ -1,3 +1,4 @@
+import { watch, closeWatches, displayItem } from './watch.mjs'
 import { StringDecoder } from 'node:string_decoder'
 import { diffLines } from 'diff'
 import { parseAllDocuments, stringify } from 'yaml'
@@ -43,19 +44,38 @@ async function named(a) {
 async function list(a, kind = a.kind, filters = {}) {
   const descriptor = await type(a, kind)
   const path = pathFor(descriptor, a.namespace)
-  const query = new URLSearchParams({ limit: '500', ...filters })
+  const paged = a.op === 'list' && a.pageSize !== undefined
+  const size = paged ? Math.min(500, integer(a.pageSize, 1, 'page size')) : 500
+  const query = new URLSearchParams({ limit: String(size), ...filters })
+  if (paged && a.continueToken) query.set('continue', a.continueToken)
   const items = []
   for (;;) {
     const page = await api(a, path + '?' + query)
     if (!Array.isArray(page?.items))
       throw Error('Expected a Kubernetes resource list.')
+    if (paged)
+      return {
+        items: a.forDisplay
+          ? page.items.map((o) => displayItem(o, descriptor))
+          : page.items.map((o) => ({
+              kind: descriptor.kind,
+              apiVersion: descriptor.apiVersion,
+              ...o,
+            })),
+        continueToken: page.metadata?.continue || '',
+        remaining: page.metadata?.remainingItemCount,
+        resourceVersion: page.metadata?.resourceVersion || '',
+      }
     for (const item of page.items) {
       // Items inside a typed list can omit their TypeMeta.
       item.kind ||= descriptor.kind
       item.apiVersion ||= descriptor.apiVersion
       items.push(item)
     }
-    if (!page.metadata?.continue) return items
+    if (!page.metadata?.continue)
+      return a.withVersion
+        ? { items, resourceVersion: page.metadata?.resourceVersion || '' }
+        : items
     query.set('continue', page.metadata.continue)
   }
 }
@@ -160,6 +180,7 @@ function stopStream(key, stream) {
 }
 
 export function closeStreams() {
+  closeWatches()
   for (const [key, stream] of streams) stopStream(key, stream)
 }
 
@@ -209,6 +230,16 @@ async function streamLogs(a, path, tail) {
 }
 
 async function logs(a) {
+  if (a.uid) {
+    const live = await api(
+      a,
+      await named({ ...a, kind: 'pods', apiVersion: 'v1' }),
+    )
+    if (live.metadata?.uid !== a.uid)
+      throw Error(
+        'Pod was replaced. Select the current pod before attaching logs.',
+      )
+  }
   const tail = integer(a.tail ?? 200, -1, 'log line count')
   const follow = a.op === 'followLogs' && !a.previous
   const query = new URLSearchParams()
@@ -263,6 +294,8 @@ async function rollback(a) {
   const deployment = await api(a, path)
   if (deployment.kind !== 'Deployment')
     throw Error('Select a Deployment to roll back.')
+  if (a.uid && deployment.metadata.uid !== a.uid)
+    throw Error('The Deployment was replaced. Review its current revisions.')
   if (deployment.spec.paused)
     throw Error('Resume this Deployment before rolling back.')
   const sets = await revisions({ ...a, uid: deployment.metadata.uid })
@@ -295,6 +328,8 @@ async function runJob(a) {
     a,
     await named({ ...a, kind: 'cronjobs.batch', apiVersion: 'batch/v1' }),
   )
+  if (a.uid && cron.metadata.uid !== a.uid)
+    throw Error('The CronJob was replaced. Review its current template.')
   const template = cron.spec.jobTemplate
   const path = pathFor(await type(a, 'jobs.batch', 'batch/v1'), a.namespace)
   await api(a, path, {
@@ -451,8 +486,14 @@ export async function cluster(a) {
       return resources(a)
     case 'namespaces':
       return (await list(a, 'namespaces')).map((obj) => obj.metadata.name)
+    case 'stopWatch':
+    case 'watch':
+      return watch(a)
     case 'list':
-      return list(a, a.kind, selector(a))
+      return list(a, a.kind, {
+        ...selector(a),
+        ...(a.fieldSelector ? { fieldSelector: a.fieldSelector } : {}),
+      })
     case 'get':
       return api(a, await named(a))
     case 'yaml':
@@ -465,6 +506,14 @@ export async function cluster(a) {
     case 'logs':
       return logs(a)
     case 'metrics':
+      if (a.podName) {
+        const path = pathFor(
+          await type(a, 'pods.metrics.k8s.io'),
+          a.namespace,
+          segment(a.podName, 'pod name'),
+        )
+        return [await api(a, path)]
+      }
       return list(a, 'pods.metrics.k8s.io', selector(a))
     case 'nodeMetrics':
       return list({ ...a, namespace: '' }, 'nodes.metrics.k8s.io')
@@ -474,15 +523,30 @@ export async function cluster(a) {
     case 'apply':
       return apply(a)
     case 'delete':
-      await api(a, await named(a), { method: 'DELETE' })
+      await api(a, await named(a), {
+        method: 'DELETE',
+        ...(a.uid
+          ? {
+              body: {
+                kind: 'DeleteOptions',
+                apiVersion: 'v1',
+                preconditions: { uid: a.uid },
+              },
+            }
+          : {}),
+      })
       return 'Deletion requested for ' + a.name
     case 'scale': {
       const replicas = integer(a.replicas, 0, 'replica count')
-      await patch(a, (await named(a)) + '/scale', { spec: { replicas } })
+      await patch(a, (await named(a)) + '/scale', {
+        ...(a.uid ? { metadata: { uid: a.uid } } : {}),
+        spec: { replicas },
+      })
       return 'Requested ' + replicas + ' replicas for ' + a.name
     }
     case 'restart':
       await patch(a, await named(a), {
+        ...(a.uid ? { metadata: { uid: a.uid } } : {}),
         spec: {
           template: {
             metadata: {

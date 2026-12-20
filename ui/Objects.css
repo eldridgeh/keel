@@ -316,3 +316,36 @@
     padding: 7px;
   }
 }
+.ko-large form {
+  height: min(700px, 88dvh);
+}
+.ko-dialog .ko-field,
+.ko-dialog .ko-fields {
+  display: grid;
+  gap: 9px;
+  grid-template-columns: minmax(0, 1fr);
+}
+.ko-dialog .ko-field {
+  border-left: 2px solid var(--line);
+  padding-left: clamp(6px, 2vw, 12px);
+}
+.ko-dialog .ko-field:focus-within {
+  border-color: var(--blue);
+}
+.ko-dialog .ko-field .ko-bar {
+  flex-wrap: nowrap;
+}
+.ko-dialog .ko-field .ko-bar button {
+  padding: 6px 8px;
+}
+.ko-dialog .ko-field textarea {
+  height: 60px;
+  resize: vertical;
+}
+.ko-dialog .ko-field .ko-check,
+.ko-dialog .ko-bar .ko-check {
+  gap: 5px;
+}
+.ko-dialog :is(.ko-field, .ko-fields) :is(input, textarea, select) {
+  max-width: 100%;
+}

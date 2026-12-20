@@ -8,6 +8,11 @@ const claims = 'persistentvolumeclaims'
 const classes = 'storageclasses.storage.k8s.io'
 const common = ['context', 'namespace', 'name']
 export const fields = {
+  objectVersion: {
+    type: 'string',
+    description:
+      'Exact claim or snapshot resourceVersion from topology.storage.',
+  },
   capacity: {
     type: 'string',
     description:
@@ -53,21 +58,21 @@ export const tools = [
     'topology.expand',
     'Increase storage requested by the named bound PVC. Optional uid checks the selected claim.',
     [...common, 'capacity'],
-    ['uid'],
+    ['uid', 'objectVersion'],
     true,
   ],
   [
     'topology.snapshot',
     'Create a VolumeSnapshot of the named bound PVC.',
     [...common, 'snapshotName'],
-    ['uid', 'snapshotClass'],
+    ['uid', 'objectVersion', 'snapshotClass'],
     true,
   ],
   [
     'topology.restore',
     'Create a new PVC from a ready VolumeSnapshot named by name. Choose the matching volume mode and a compatible storage class.',
     [...common, 'claimName', 'capacity'],
-    ['uid', 'storageClass', 'accessMode', 'volumeMode'],
+    ['uid', 'objectVersion', 'storageClass', 'accessMode', 'volumeMode'],
     true,
   ],
 ]
@@ -173,6 +178,7 @@ function routing(data) {
   const gateways = index(
     data[gates].map((g) => ({
       ...id(g),
+      gatewayClass: g.spec?.gatewayClassName,
       addresses: g.status?.addresses?.map((a) => a.value) || [],
       listeners: (g.spec?.listeners || []).map(
         ({ name, port, protocol, hostname }) => ({
@@ -224,6 +230,7 @@ function routing(data) {
             p?.name === ref.name &&
             (p.namespace || namespace) === ns &&
             (p.kind || 'Gateway') === kind &&
+            (p.group ?? gateway) === (ref.group ?? gateway) &&
             p.sectionName === ref.sectionName &&
             p.port === ref.port,
         )
@@ -271,11 +278,31 @@ async function network(a) {
   const byService = group(paths, (r) => key(r.namespaceRef, r.service))
   const podsByNs = group(data.pods, (p) => p.metadata.namespace)
   const podIndex = index(data.pods.map(podRef))
-  const slices = group(data[sliceKind], (s) =>
-    key(
-      s.metadata.namespace,
-      s.metadata.labels?.['kubernetes.io/service-name'],
-    ),
+  const serviceUIDs = new Map(
+    data.services.map((s) => [keyOf(id(s)), s.metadata.uid]),
+  )
+  const slices = group(
+    data[sliceKind].filter((slice) => {
+      const m = slice.metadata
+      const name = m.labels?.['kubernetes.io/service-name']
+      if (!name) return false
+      const uid = serviceUIDs.get(key(m.namespace, name))
+      const owner = m.ownerReferences?.find((o) => o.kind === 'Service')
+      if (owner && (owner.name !== name || (owner.uid && owner.uid !== uid))) {
+        warnings.push(
+          'EndpointSlice ' +
+            keyOf(id(slice)) +
+            ' · Service owner is missing or replaced',
+        )
+        return false
+      }
+      return true
+    }),
+    (s) =>
+      key(
+        s.metadata.namespace,
+        s.metadata.labels?.['kubernetes.io/service-name'],
+      ),
   )
   const rules = data[policies].map((p) => {
     const spec = p.spec || {}
@@ -312,7 +339,9 @@ async function network(a) {
       endpoints: (slice.endpoints || []).map((e) => {
         const t = e.targetRef
         const target =
-          t?.kind === 'Pod'
+          t?.kind === 'Pod' &&
+          (!t.namespace || t.namespace === namespace) &&
+          (!t.apiVersion || t.apiVersion === 'v1')
             ? podIndex.get(key(t.namespace || namespace, t.name))
             : null
         const pod = target && (!t.uid || t.uid === target.uid) ? target : null
@@ -324,6 +353,7 @@ async function network(a) {
           conditions: e.conditions || {},
           pod,
           target: t?.name,
+          targetNamespace: t?.namespace,
           targetKind: t?.kind,
         }
       }),
@@ -378,6 +408,8 @@ async function storage(a) {
     primary,
   )
   const consumers = new Map()
+  const claimIndex = new Map(data[claims].map((c) => [keyOf(id(c)), c]))
+  const missing = []
   for (const p of data.pods)
     for (const v of p.spec?.volumes || []) {
       const name =
@@ -385,6 +417,24 @@ async function storage(a) {
         (v.ephemeral?.volumeClaimTemplate && p.metadata.name + '-' + v.name)
       if (!name) continue
       const k = key(p.metadata.namespace, name)
+      const claim = claimIndex.get(k)
+      // Generic ephemeral claims are valid only for their owning Pod.
+      const ephemeral = v.ephemeral?.volumeClaimTemplate
+      if (
+        !claim ||
+        (ephemeral &&
+          !claim.metadata.ownerReferences?.some(
+            (o) => o.kind === 'Pod' && o.controller && o.uid === p.metadata.uid,
+          ))
+      ) {
+        missing.push({
+          ...podRef(p),
+          claim: name,
+          volume: v.name,
+          reason: claim ? 'Different owner' : 'Missing or unreadable',
+        })
+        continue
+      }
       if (!consumers.has(k)) consumers.set(k, [])
       consumers.get(k).push({
         ...podRef(p),
@@ -404,8 +454,10 @@ async function storage(a) {
     claimUID: p.spec?.claimRef?.uid,
   }))
   return {
+    missing,
     claims: data[claims].map((p) => ({
       ...id(p),
+      objectVersion: p.metadata.resourceVersion,
       phase: p.status?.phase,
       capacity: p.status?.capacity?.storage,
       requested: p.spec?.resources?.requests?.storage,
@@ -430,6 +482,10 @@ async function storage(a) {
     })),
     snapshots: data[snapshots].map((s) => ({
       ...id(s),
+      objectVersion: s.metadata.resourceVersion,
+      content:
+        s.status?.boundVolumeSnapshotContentName ||
+        s.spec?.source?.volumeSnapshotContentName,
       claim: s.spec?.source?.persistentVolumeClaimName,
       snapshotClass: s.spec?.volumeSnapshotClassName,
       ready: s.status?.readyToUse,
@@ -502,6 +558,13 @@ async function change(a) {
   if (a.uid && target.metadata.uid !== a.uid)
     throw Error(
       'The selected object has been replaced. Refresh before retrying.',
+    )
+  if (
+    a.objectVersion != null &&
+    a.objectVersion !== target.metadata.resourceVersion
+  )
+    throw Error(
+      'The selected object has changed. Refresh and review the latest version.',
     )
   if (target.metadata.deletionTimestamp)
     throw Error('This object is terminating.')

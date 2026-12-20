@@ -10,7 +10,14 @@ import {
   Sparkles,
   X,
 } from 'lucide-react'
+import Wave from './Wave.jsx'
+import { views } from './features.js'
 import './Fleet.css'
+
+// The shell restores this same modal object on Back from the resource browser.
+// Retain navigation and scroll positions only for that history entry.
+const navigation = new WeakMap()
+const remembered = new WeakMap()
 
 const num = (n, dp = 1) =>
   n.toLocaleString(undefined, { maximumFractionDigits: dp })
@@ -98,14 +105,14 @@ function Capacity({ row }) {
     </div>
   )
 }
-function PodList({ pods, openResource, go }) {
+function PodList({ pods, go }) {
   return (
     <div className="fl-group">
       {pods.map((p) => (
         <div key={p.uid} className="fl-split">
           <button
             className="fl-row"
-            onClick={() => openResource('pods', p.name, p.namespace)}
+            onClick={() => go(target('scheduling', p))}
           >
             <span className="grow">
               {p.name}
@@ -139,8 +146,7 @@ function PodList({ pods, openResource, go }) {
     </div>
   )
 }
-function Overview({ d, go, openResource }) {
-  const [view, setView] = useState('Nodes')
+function Overview({ d, go, view, setView }) {
   const bad = d.nodes.filter((n) => color(n) !== 'green')
   const ready = d.nodes.filter((n) => n.ready === 'True').length
   const problems = d.problems.length + bad.length
@@ -194,9 +200,7 @@ function Overview({ d, go, openResource }) {
             </button>
           ))}
         </div>
-        {view === 'Problems' && (
-          <PodList pods={d.problems} openResource={openResource} go={go} />
-        )}
+        {view === 'Problems' && <PodList pods={d.problems} go={go} />}
         {view === 'Problems' && !problems && (
           <p className="empty">
             {d.active == null
@@ -212,8 +216,7 @@ function Overview({ d, go, openResource }) {
   )
 }
 
-function Node({ d, openResource, go, edit }) {
-  const [view, setView] = useState('Conditions')
+function Node({ d, openResource, go, edit, view, setView, report }) {
   return (
     <>
       <div className="fl-nodehead">
@@ -231,11 +234,11 @@ function Node({ d, openResource, go, edit }) {
           {d.cordoned ? 'Uncordon' : 'Cordon'}
         </button>
         <button
-          className="danger"
+          className="danger fl-drain-button"
           disabled={!d.pods}
           onClick={() => edit({ type: 'drain' })}
         >
-          Drain
+          {report?.resume ? 'Resume drain' : 'Drain'}
         </button>
       </div>
       <Capacity row={d} />
@@ -285,7 +288,7 @@ function Node({ d, openResource, go, edit }) {
         )}
         {view === 'Pods' &&
           (d.pods?.length ? (
-            <PodList pods={d.pods} openResource={openResource} go={go} />
+            <PodList pods={d.pods} go={go} />
           ) : (
             <p className="empty">
               {d.pods ? 'No assigned pods.' : 'Pod list unavailable.'}
@@ -335,12 +338,14 @@ function Node({ d, openResource, go, edit }) {
   )
 }
 
-function Scheduling({ d, go, openResource }) {
-  const [view, setView] = useState('Nodes')
+function Scheduling({ d, go, openResource, view, setView }) {
   const rows = [...d.nodes].sort(
     (a, b) => a.blockers.length - b.blockers.length,
   )
-  const event = d.evidence[0]
+  const event = d.evidence.find((e) => !e.object || e.object.startsWith('Pod/'))
+  const priority = d.preemption
+  const claims = d.claims || []
+
   return (
     <>
       <section className="fl-evidence">
@@ -362,6 +367,27 @@ function Scheduling({ d, go, openResource }) {
           {d.scheduler} · {d.namespace}
           {event ? ' · ' + timestamp(event.time) : ''}
         </small>
+        {d.podGroup && (
+          <small>
+            PodGroup {d.podGroup.name} · {d.podGroup.phase || 'Phase unknown'}
+            {d.podGroup.minMember != null &&
+              ' · Minimum members ' + d.podGroup.minMember}
+          </small>
+        )}
+        {d.queue && (
+          <small>
+            Queue {d.queue.name} · {d.queue.state || 'State unknown'}
+            {d.queue.pending != null && ' · Pending ' + d.queue.pending}
+          </small>
+        )}
+        {!d.assigned && priority?.nominatedNode && (
+          <small className="gold">
+            Nominated for {priority.nominatedNode} · Assignment pending
+          </small>
+        )}
+        {priority?.reported && !d.assigned && (
+          <small>Preemption mentioned · See Events and Constraints</small>
+        )}
         {d.gates.length > 0 && (
           <p className="gold">Scheduling gates · {d.gates.join(', ')}</p>
         )}
@@ -370,6 +396,7 @@ function Scheduling({ d, go, openResource }) {
             ? 'This pod already has a node. Check container startup and volume events.'
             : d.message ||
               event?.message ||
+              d.podGroup?.conditions?.find((c) => c.message)?.message ||
               'No scheduler explanation reported.'}
         </p>
       </section>
@@ -381,7 +408,12 @@ function Scheduling({ d, go, openResource }) {
         ))}
       </div>
       <div className="fl-tabs">
-        {['Nodes', 'Constraints', 'Events'].map((v) => (
+        {[
+          'Nodes',
+          'Constraints',
+          'Events',
+          ...(claims.length ? ['Volumes'] : []),
+        ].map((v) => (
           <button key={v} aria-pressed={v === view} onClick={() => setView(v)}>
             {v}
           </button>
@@ -391,6 +423,21 @@ function Scheduling({ d, go, openResource }) {
         {view === 'Nodes' && (
           <>
             <small>{d.scope}</small>
+            {d.scheduler !== 'default-scheduler' && (
+              <small className="gold">
+                The {d.scheduler} scheduler can apply different filters. Check
+                its events and queue status.
+              </small>
+            )}
+            {claims.some((c) => c.issue) && (
+              <button
+                className="fl-row gold"
+                onClick={() => setView('Volumes')}
+              >
+                Check volume binding · {claims.find((c) => c.issue).issue}{' '}
+                <ChevronRight size={14} />
+              </button>
+            )}
             <div className="fl-group">
               {rows.map((r) => (
                 <button
@@ -404,15 +451,17 @@ function Scheduling({ d, go, openResource }) {
                       className={
                         r.blockers.length
                           ? 'red'
-                          : r.available
-                            ? 'green'
-                            : 'gold'
+                          : r.assessment === 'unknown' || !r.available
+                            ? 'gold'
+                            : 'mut'
                       }
                     >
                       {r.blockers.join(' · ') ||
-                        (r.available
-                          ? 'No conflict found in these checks'
-                          : 'Resource fit unknown')}
+                        (!r.available
+                          ? 'Resource fit unknown'
+                          : r.assessment === 'unknown'
+                            ? 'Placement uncertain'
+                            : 'No conflict found in these checks')}
                     </small>
                     {r.notes.length > 0 && (
                       <small className="gold">{r.notes.join(' · ')}</small>
@@ -430,37 +479,116 @@ function Scheduling({ d, go, openResource }) {
                 </button>
               ))}
             </div>
-            {!rows.length && <p className="empty">No nodes reported.</p>}
+            {!rows.length && (
+              <p className="empty">
+                {d.warnings.some((w) => w.startsWith('Node list unavailable'))
+                  ? 'Node list unavailable.'
+                  : 'No nodes reported.'}
+              </p>
+            )}
           </>
         )}
+        {view === 'Volumes' &&
+          claims.map((c) => (
+            <section key={c.name} className="fl-evidence">
+              <strong>{c.name}</strong>
+              <small>
+                {[c.phase || 'Phase unknown', c.storageClass, c.bindingMode]
+                  .filter(Boolean)
+                  .join(' · ')}
+              </small>
+              {c.volume && <small>PV · {c.volume}</small>}
+              {c.selectedNode && (
+                <small>Selected for provisioning · {c.selectedNode}</small>
+              )}
+              {c.issue && <p className="gold">{c.issue}</p>}
+              {(c.nodeAffinity || c.allowedTopologies) && (
+                <pre>
+                  {JSON.stringify(
+                    c.nodeAffinity || c.allowedTopologies,
+                    null,
+                    2,
+                  )}
+                </pre>
+              )}
+            </section>
+          ))}
         {view === 'Constraints' && (
-          <pre>{JSON.stringify(d.constraints, null, 2)}</pre>
+          <>
+            {priority && (
+              <section className="fl-evidence">
+                <strong>Preemption</strong>
+                <small>
+                  Priority {priority.priority ?? 'unknown'}
+                  {priority.priorityClassName &&
+                    ' · ' + priority.priorityClassName}{' '}
+                  · {priority.policy || 'Policy unspecified'}
+                </small>
+                <p>
+                  {priority.reported
+                    ? 'Preemption is mentioned in scheduler evidence.'
+                    : 'No preemption details in the available evidence.'}{' '}
+                  The comparison uses current requests and assumes no evictions.
+                </p>
+              </section>
+            )}
+            {(d.podGroup || d.queue) && (
+              <pre>
+                {JSON.stringify(
+                  { podGroup: d.podGroup, queue: d.queue },
+                  null,
+                  2,
+                )}
+              </pre>
+            )}
+            <pre>{JSON.stringify(d.constraints, null, 2)}</pre>
+          </>
         )}
         {view === 'Events' &&
           (d.evidence.length ? (
             d.evidence.map((e, i) => (
               <div key={i}>
                 <strong>{e.reason}</strong>
-                <small>{timestamp(e.time)}</small>
+                <small>
+                  {[e.object, e.reporter, timestamp(e.time)]
+                    .filter(Boolean)
+                    .join(' · ')}
+                </small>
                 <p>{e.message}</p>
               </div>
             ))
           ) : (
-            <p className="empty">No recent scheduler events.</p>
+            <p className="empty">
+              {d.warnings.some((w) => w.includes('events unavailable'))
+                ? 'Event history incomplete.'
+                : 'No recent scheduler events.'}
+            </p>
           ))}
       </div>
     </>
   )
 }
 
-function Editor({ draft, d, call, notify, done, onClose, scope }) {
+function Editor({
+  draft,
+  d,
+  call,
+  notify,
+  done,
+  onClose,
+  scope,
+  report,
+  setReport,
+}) {
   const el = useRef()
-  const [busy, setBusy] = useState(false),
-    [report, setReport] = useState(null)
+  const [busy, setBusy] = useState(false)
+  const [batchSize, setBatchSize] = useState(report?.batchSize || 20)
   const [key, setKey] = useState(draft.key || ''),
     [value, setValue] = useState(draft.value || '')
   const [effect, setEffect] = useState(draft.effect || 'NoSchedule')
-  const [allowEmptyDir, setAllow] = useState(false)
+  const [allowEmptyDir, setAllow] = useState(
+    report?.resume?.allowEmptyDir ?? false,
+  )
   const { type, existing } = draft
   const editing = ['label', 'taint'].includes(type)
   const title = editing
@@ -491,9 +619,21 @@ function Editor({ draft, d, call, notify, done, onClose, scope }) {
         effect,
         action,
         allowEmptyDir,
+        batchSize,
+        resume: report?.resume,
       })
-      if (type === 'drain') setReport(result)
-      else {
+      if (type === 'drain') {
+        const progress = { ...result, batchSize }
+        for (const key of [
+          'accepted',
+          'blocked',
+          'unknown',
+          'skipped',
+          'noLongerAssigned',
+        ])
+          progress[key] = [...(report?.[key] || []), ...(result[key] || [])]
+        setReport(progress)
+      } else {
         notify('Node updated · ' + d.name)
         el.current.close()
         onClose()
@@ -509,7 +649,7 @@ function Editor({ draft, d, call, notify, done, onClose, scope }) {
   const local = pods.filter((p) => p.skip === 'Local emptyDir')
   return (
     <dialog
-      className="fl-editor"
+      className={'fl-editor' + (type === 'drain' ? ' fl-drain' : '')}
       ref={el}
       aria-label={title}
       onKeyDown={(e) => e.stopPropagation()}
@@ -536,36 +676,104 @@ function Editor({ draft, d, call, notify, done, onClose, scope }) {
         </small>
         {report ? (
           <>
-            <p>
-              Node cordoned · {report.accepted.length} evictions accepted ·{' '}
-              {report.blocked.length} blocked · {report.skipped.length} skipped
-            </p>
-            <strong>
-              {report.remaining?.length ?? 'Unknown'} workloads still present
-            </strong>
-            <small>
-              Eviction is asynchronous. Refresh the node’s pod list to follow
-              termination.
-            </small>
-            {report.warning && <p className="gold">{report.warning}</p>}
-            {[...report.blocked, ...report.skipped].map((p) => (
-              <p key={p.uid}>
-                {p.namespace}/{p.name}
-                <small>{p.reason}</small>
+            <div
+              className="fl-progress fl-block"
+              aria-live="polite"
+              aria-busy={busy}
+            >
+              <p>
+                {report.cordoned
+                  ? 'Node cordoned'
+                  : report.cordoned === false
+                    ? 'Node uncordoned'
+                    : 'Cordon unconfirmed'}{' '}
+                · {report.accepted.length}{' '}
+                {report.accepted.length === 1 ? 'eviction' : 'evictions'}{' '}
+                accepted · {report.blocked.length} blocked ·{' '}
+                {report.unknown.length} uncertain · {report.skipped.length}{' '}
+                skipped
               </p>
-            ))}
-            <button className="primary" onClick={dismiss}>
-              Back to node
-            </button>
+              <strong>
+                {report.remaining
+                  ? report.remaining.length +
+                    ' ' +
+                    (report.remaining.length === 1 ? 'workload' : 'workloads') +
+                    ' still present'
+                  : 'Remaining workloads unknown'}
+              </strong>
+              <small>
+                Eviction is asynchronous. Refresh the node’s pod list to follow
+                termination.
+                {report.noLongerAssigned.length > 0 &&
+                  ' ' +
+                    report.noLongerAssigned.length +
+                    ' original Pods no longer assigned.'}
+              </small>
+              {report.warning && <p className="gold">{report.warning}</p>}
+              {report.resume && report.cordoned && (
+                <p>
+                  Original Pods left to check · {report.resume.pending.length}.
+                  Batch limit · {batchSize}.
+                </p>
+              )}
+              {report.unknown.length > 0 && (
+                <small className="gold">
+                  Verify uncertain requests before retrying. Continue skips
+                  them.
+                </small>
+              )}
+              {[
+                ['Uncertain', report.unknown],
+                ['Blocked', report.blocked],
+                ['Skipped', report.skipped],
+                ['Accepted', report.accepted],
+              ].map(
+                ([label, items]) =>
+                  items.length > 0 && (
+                    <details
+                      key={label}
+                      open={label === 'Uncertain' || label === 'Blocked'}
+                    >
+                      <summary>
+                        {label} · {items.length}
+                      </summary>
+                      {items.map((p) => (
+                        <p key={p.uid}>
+                          {p.namespace}/{p.name}
+                          <small>{p.reason}</small>
+                          {label === 'Uncertain' && (
+                            <small>UID · {p.uid}</small>
+                          )}
+                        </p>
+                      ))}
+                    </details>
+                  ),
+              )}
+            </div>
+            <div className="row">
+              <button disabled={busy} onClick={dismiss}>
+                Back to node
+              </button>
+              <span className="grow" />
+              {report.resume && report.cordoned && (
+                <button
+                  disabled={busy}
+                  className="destructive"
+                  onClick={() => submit('set')}
+                >
+                  {busy ? 'Requesting…' : 'Continue drain'}
+                </button>
+              )}
+            </div>
           </>
         ) : (
           <>
             {type === 'drain' && (
-              <>
+              <div className="fl-progress fl-block">
                 <p>
                   Cordon this node and request eviction for managed pods across
                   all namespaces. Kubernetes enforces disruption budgets. No
-                  forced deletes.
+                  forced deletes. Review each batch before continuing.
                 </p>
                 <small>
                   DaemonSet, static, unmanaged and terminating pods stay in
@@ -576,12 +784,25 @@ function Editor({ draft, d, call, notify, done, onClose, scope }) {
                     <input
                       type="checkbox"
                       checked={allowEmptyDir}
+                      disabled={busy}
                       onChange={(e) => setAllow(e.target.checked)}
                     />
                     Include {local.length} pods with emptyDir and discard their
                     local data
                   </label>
                 )}
+                <label className="row">
+                  Pods per batch
+                  <select
+                    value={batchSize}
+                    disabled={busy}
+                    onChange={(e) => setBatchSize(Number(e.target.value))}
+                  >
+                    {[1, 5, 10, 20].map((n) => (
+                      <option key={n}>{n}</option>
+                    ))}
+                  </select>
+                </label>
                 <strong>
                   {
                     pods.filter(
@@ -592,7 +813,7 @@ function Editor({ draft, d, call, notify, done, onClose, scope }) {
                   }{' '}
                   eligible in this snapshot
                 </strong>
-              </>
+              </div>
             )}
             {type === 'cordon' && (
               <p>
@@ -665,7 +886,7 @@ function Editor({ draft, d, call, notify, done, onClose, scope }) {
                 disabled={busy || (editing && !key.trim())}
                 onClick={() => submit('set')}
               >
-                {editing ? 'Save' : title}
+                {busy ? 'Requesting…' : editing ? 'Save' : title}
               </button>
             </div>
           </>
@@ -685,6 +906,8 @@ function Page({
   ask,
   notify,
   refresh,
+  publish,
+  covered,
   active,
 }) {
   const [d, setData] = useState(null),
@@ -693,8 +916,50 @@ function Page({
   const [draft, edit] = useState(null),
     [error, fail] = useState('')
   const { mode, name, uid, namespace } = page
-  const callbacks = useRef({ call, notify })
-  callbacks.current = { call, notify }
+  const state = useRef(remembered.get(page) || {}).current
+  const [report, setReport] = useState(state.report)
+  const [view, setView] = useState(
+    state.view || (mode === 'node' ? 'Conditions' : 'Nodes'),
+  )
+  const scroll = useRef()
+  const callbacks = useRef()
+  callbacks.current = { call, notify, publish }
+  useLayoutEffect(() => {
+    remembered.set(page, state)
+    state.view = view
+    state.report = report
+  }, [state, page, view, report])
+  useLayoutEffect(() => {
+    if (active && d && scroll.current && state.top)
+      scroll.current.scrollTop = state.top
+  }, [active, !!d, state])
+  useEffect(() => {
+    if (!active || covered) return
+    callbacks.current.publish?.({
+      kind: mode === 'node' ? 'nodes' : mode === 'scheduling' ? 'pods' : '',
+      name: name || '',
+      namespace,
+      uid: uid || d?.uid || '',
+      view: views[mode][0],
+      tab: draft?.type || view,
+      observedAt: d?.sampledAt,
+      scheduler: d?.scheduler,
+      pod: mode === 'scheduling' ? name : undefined,
+      podUid: mode === 'scheduling' ? uid || d?.uid : undefined,
+    })
+  }, [
+    active,
+    covered,
+    mode,
+    name,
+    namespace,
+    uid,
+    d?.uid,
+    d?.scheduler,
+    d?.sampledAt,
+    view,
+    draft?.type,
+  ])
   const load = () => tick((i) => i + 1)
   useEffect(() => {
     let live = true
@@ -744,6 +1009,7 @@ function Page({
       JSON.stringify({
         context: scope.context,
         mode,
+        view,
         name,
         namespace,
         warnings: d.warnings,
@@ -809,29 +1075,44 @@ function Page({
           <span className="fl-caption">Ask</span>
         </button>
       </div>
-      <div className="fl-scroll">
+      <div
+        className="fl-scroll"
+        ref={scroll}
+        onScroll={(e) => {
+          if (active && d) state.top = e.currentTarget.scrollTop
+        }}
+      >
         {!d ? (
-          <div className="empty">{busy ? 'Reading cluster state…' : error}</div>
+          busy ? (
+            <Wave label="Reading cluster" />
+          ) : (
+            <div className="empty">{error}</div>
+          )
         ) : (
           <div className="fl-block fade">
             {mode === 'overview' ? (
-              <Overview {...{ d, go, openResource }} />
+              <Overview {...{ d, go, view, setView }} />
             ) : mode === 'node' ? (
-              <Node {...{ d, go, openResource, edit }} />
+              <Node {...{ d, go, openResource, edit, view, setView, report }} />
             ) : (
-              <Scheduling {...{ d, go, openResource }} />
+              <Scheduling {...{ d, go, openResource, view, setView }} />
             )}
           </div>
         )}
       </div>
       {draft && (
         <Editor
-          {...{ draft, d, scope, call, notify }}
+          {...{ draft, d, scope, call, notify, setReport }}
+          report={draft.type === 'drain' ? report : null}
           done={() => {
+            if (draft.type === 'uncordon') setReport(null)
             load()
             refresh()
           }}
-          onClose={() => edit(null)}
+          onClose={() => {
+            if (!report?.resume || !report.cordoned) setReport(null)
+            edit(null)
+          }}
         />
       )}
     </div>
@@ -849,10 +1130,16 @@ export default function Fleet({ mode, obj, pods = [], ...props }) {
     mode === 'node'
       ? obj?.metadata
       : options.find((p) => p.pending) || options[0]
-  const [stack, setStack] = useState(() => [
-    target(mode, mode === 'overview' ? null : selected),
-  ])
-  const [picker, pick] = useState(selected?.uid)
+  const [stack, setStack] = useState(
+    () =>
+      navigation.get(props.modal) || [
+        target(mode, mode === 'overview' ? null : selected),
+      ],
+  )
+  useLayoutEffect(() => {
+    if (props.modal) navigation.set(props.modal, stack)
+  }, [props.modal, stack])
+  const [picker, pick] = useState(stack[0].uid)
   const origins = useRef([])
   const go = (p) => {
     origins.current.push(document.activeElement)

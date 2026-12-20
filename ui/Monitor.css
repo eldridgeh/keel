@@ -56,7 +56,7 @@
   padding: 12px 5px 12px 0;
   overflow-wrap: anywhere;
 }
-.km .km-page:has(.km-item) {
+.km .km-list {
   gap: 0;
   padding-top: 4px;
 }
@@ -104,7 +104,8 @@
 }
 .km footer {
   border-top: 1px solid var(--line);
-  padding-top: 12px;
+  padding: 8px 0 0;
+  background: transparent;
 }
 .km small,
 .km p {
@@ -123,6 +124,9 @@
 .km .km-heading {
   flex-wrap: wrap;
   gap: 6px;
+}
+.km .km-heading span {
+  white-space: normal;
 }
 .km .km-heading svg {
   color: var(--blue);
@@ -148,7 +152,7 @@
   font-size: 12px;
   color: var(--mut);
 }
-.km label :is(input, textarea) {
+.km label :is(input, textarea, select) {
   width: 100%;
   font-size: 13px;
   color: var(--fg);
@@ -213,6 +217,110 @@
 .km .km-description {
   display: none;
 }
+.km .km-full {
+  margin: 7px 0 14px;
+  padding: 13px;
+  color: var(--blue);
+  justify-content: space-between;
+  text-align: left;
+  background: var(--sel);
+  border: 1px solid transparent;
+  gap: 12px;
+}
+.km .km-full > span {
+  flex: 1;
+}
+.km .km-caption {
+  padding: 0 8px 5px;
+  color: var(--mut);
+  font-size: 12px;
+  font-weight: 550;
+}
+.km .km-columns,
+.km .km-guide {
+  display: grid;
+  align-items: start;
+  gap: 16px;
+  grid-template-columns: minmax(0, 1fr);
+}
+.km .km-guide {
+  padding: 16px;
+  border-radius: 10px;
+  background: var(--bg);
+}
+.km .km-guide > div {
+  display: grid;
+  grid-template-columns: 16px 1fr;
+  gap: 10px;
+}
+.km .km-guide svg {
+  margin-top: 2px;
+  color: var(--blue);
+}
+.km .km-guide small {
+  margin-top: 3px;
+}
+.km .km-inline {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  color: var(--blue);
+}
+.km .km-inline button {
+  font-size: 12px;
+  padding-inline: 8px;
+  gap: 6px;
+}
+.km .km-rows > div {
+  display: grid;
+  align-items: center;
+  grid-template-columns: minmax(0, 1fr) auto;
+  padding: 10px 0;
+  column-gap: 12px;
+  border-bottom: 1px solid var(--line);
+}
+.km .km-rows small {
+  grid-column: 1/-1;
+}
+.km .km-rows span {
+  grid-area: 1 / 2;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--gold);
+}
+.km .km-rows :is([data-status='ready'], [data-status='data']) {
+  color: var(--green);
+}
+.km .km-rows [data-status='error'] {
+  color: var(--red);
+}
+.km .km-rows [data-status='reuse'] {
+  color: var(--mut);
+}
+.km .km-rows [data-status='install'] {
+  color: var(--blue);
+}
+.km .km-warning {
+  color: var(--gold);
+}
+@container (min-width: 605px) {
+  .km .km-columns {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: clamp(20px, 4cqw, 44px);
+  }
+  .km .km-rows > div {
+    grid-template-columns: 23% minmax(0, 1fr) 110px;
+  }
+  .km .km-rows small {
+    grid-column: 2;
+  }
+  .km .km-rows span {
+    grid-column: 3;
+    justify-self: end;
+  }
+}
 @container (min-width: 710px) {
   .km .km-item {
     grid-template-columns: 18px minmax(175px, 29%) 1fr 115px 14px;
@@ -245,6 +353,13 @@
   .km .km-inventory > div {
     grid-template-columns: 1fr;
   }
+  .km .km-full {
+    gap: 8px;
+    padding: 10px;
+  }
+  .km footer {
+    gap: 5px;
+  }
   .km footer button {
     padding-inline: 8px;
     gap: 5px;
@@ -252,6 +367,15 @@
   }
   .km .km-top span + span {
     max-width: 65%;
+  }
+}
+@container (max-width: 285px) {
+  .km footer svg,
+  .km .km-full > svg:first-child {
+    display: none;
+  }
+  .km footer small {
+    font-size: 11px;
   }
 }
 @media (prefers-reduced-motion: reduce) {

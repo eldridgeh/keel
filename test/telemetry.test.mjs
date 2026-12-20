@@ -58,6 +58,15 @@ async function fixture(t, custom = () => undefined) {
     const value = custom(row)
     if (value !== undefined) return send(value, value?.code || 200)
     if (path === '/api/v1/services') return send({ items: services })
+    const single = services.find(
+      (s) =>
+        path ===
+        '/api/v1/namespaces/' +
+          s.metadata.namespace +
+          '/services/' +
+          s.metadata.name,
+    )
+    if (single) return send(single)
     if (path === '/api/v1/nodes')
       return send({ items: [{ metadata: { name: 'west-1' } }] })
     if (path.endsWith('/metrics') || path.endsWith('/metrics/cadvisor'))
@@ -77,7 +86,14 @@ async function fixture(t, custom = () => undefined) {
           },
         ],
       })
-    if (path.endsWith('/api/v1/query')) return send({ status: 'success' })
+    if (path.endsWith('/api/v1/query'))
+      return send({
+        status: 'success',
+        data: {
+          resultType: 'vector',
+          result: [{ metric: { __name__: 'up' }, value: [1, '4'] }],
+        },
+      })
     if (path.endsWith('/api/v1/query_range'))
       return send({
         status: 'success',
@@ -85,7 +101,7 @@ async function fixture(t, custom = () => undefined) {
           resultType: 'matrix',
           result: [
             {
-              metric: { pod: 'web-pod' },
+              metric: { pod: 'web-pod', uid: 'pod-uid', namespace: 'shop' },
               values: [
                 [params.end - 60, '13.4'],
                 [params.end - 45, 'NaN'],
@@ -100,6 +116,8 @@ async function fixture(t, custom = () => undefined) {
           _time: instant(48),
           _msg: 'timeout',
           'k8s.pod.name': 'web-pod',
+          'k8s.namespace.name': 'shop',
+          'k8s.pod.uid': 'pod-uid',
         }) + '\n',
       )
     if (path.endsWith('/select/jaeger/api/services'))
@@ -327,7 +345,7 @@ function objects({ path }) {
   }
   const spec = { containers: [container] }
   const pod = {
-    metadata: metadata('web-pod', 'pod-uid', 'rs-2'),
+    metadata: metadata('web-pod', 'pod-uid', 'rs-2', 450),
     spec,
     status: {
       containerStatuses: [
@@ -347,7 +365,7 @@ function objects({ path }) {
   }
   const set = (id) => ({
     metadata: {
-      ...metadata('rs-' + id, 'rs-' + id, 'current', id === 1 ? 110 : 80),
+      ...metadata('rs-' + id, 'rs-' + id, 'current', id === 1 ? 550 : 480),
       annotations: { 'deployment.kubernetes.io/revision': String(id) },
     },
     spec: {
@@ -474,7 +492,12 @@ test('investigation falls back to Prometheus and excludes unrelated archived mes
           pod: 'web-pod',
           'k8s.pod.uid': 'old',
         },
-        { _time: instant(360), _msg: 'before pod creation', pod: 'web-pod' },
+        {
+          _time: instant(600),
+          _msg: 'before pod creation',
+          pod: 'web-pod',
+          namespace: 'shop',
+        },
       ]
         .map((x) => JSON.stringify(x))
         .join('\n')
@@ -491,4 +514,228 @@ test('investigation falls back to Prometheus and excludes unrelated archived mes
   assert.ok(
     requests.find((r) => r.params.query?.includes('kubernetes.pod_name:in')),
   )
+})
+
+test('a reachable empty store does not outrank a working service, explicit selection stays pinned', async (t) => {
+  const { run, requests, services } = await fixture(t, ({ path }) => {
+    if (path.includes('/services/a-prometheus:'))
+      return { code: 503, message: 'unavailable' }
+    if (!path.includes('victoria-metrics')) return
+    if (path.endsWith('/query'))
+      return { status: 'success', data: { resultType: 'vector', result: [] } }
+    if (path.endsWith('/query_range'))
+      return { status: 'success', data: { resultType: 'matrix', result: [] } }
+  })
+  services.push(svc('a-prometheus', 9090))
+  const { sources } = await run('discover')
+  const vm = sources.find((s) => s.id === 'victoriaMetrics')
+  assert.equal(vm.status, 'empty')
+  assert.equal(vm.reachable, true)
+  assert.equal(vm.hasSamples, false)
+  const prom = sources.find((s) => s.id === 'prometheus')
+  assert.equal(prom.status, 'ready')
+  assert.equal(prom.endpoint, 'observe/prometheus-server:80')
+  assert.ok(requests.every((r) => !r.params.query?.includes('vector(1)')))
+  const data = await run('range', { query: 'up' })
+  assert.equal(data.endpoint, prom.endpoint)
+  assert.equal(data.series.length, 1)
+  const pinned = await run('range', {
+    query: 'up',
+    source: 'victoriaMetrics',
+    endpoint: vm.endpoint,
+  })
+  assert.deepEqual(pinned.series, [])
+  assert.equal(pinned.endpoint, vm.endpoint)
+})
+
+test('custom service overrides require a real TCP port, retain fixed paths, and cannot route writes', async (t) => {
+  const { run, requests, services } = await fixture(t)
+  const custom = svc('redwood', 11111, {
+    ports: [
+      { port: 11111, name: 'https-console' },
+      { port: 20000, protocol: 'UDP' },
+    ],
+  })
+  services.push(custom)
+  const args = {
+    source: 'prometheus',
+    endpoint: 'observe/redwood:11111',
+    query: 'up',
+  }
+  assert.equal((await run('range', args)).endpoint, args.endpoint)
+  assert.deepEqual(
+    requests.map((r) => r.path),
+    [
+      '/api/v1/namespaces/observe/services/redwood',
+      '/api/v1/namespaces/observe/services/https:redwood:11111/proxy/api/v1/query_range',
+    ],
+  )
+  for (const endpoint of [
+    'observe/redwood:20000',
+    'observe/redwood:80',
+    'observe/alertmanager-elsewhere:9093',
+    'observe/redwood:11111/proxy',
+    'observe/redwood:0',
+  ]) {
+    await assert.rejects(run('range', { ...args, endpoint }))
+  }
+  await assert.rejects(
+    run('silence', {
+      ...args,
+      labels: '{"namespace":"shop"}',
+      createdBy: 'ops',
+      comment: 'test',
+      minutes: 10,
+    }),
+  )
+  assert.ok(requests.every((r) => r.method === 'GET'))
+  custom.metadata.labels = { 'app.kubernetes.io/name': 'prometheus' }
+  const prom = (await run('discover')).sources.find(
+    (s) => s.id === 'prometheus',
+  )
+  assert.ok(prom.endpoints.includes(args.endpoint))
+})
+
+test('reused pod names cannot contribute previous samples, overlapping rates or inflated CFS percentages', async (t) => {
+  const { run, requests } = await fixture(t, (row) => {
+    const { path, params } = row
+    const resource = objects(row)
+    if (path === '/api/v1/namespaces/shop/pods') {
+      const other = structuredClone(resource.items[0])
+      Object.assign(other.metadata, {
+        name: 'db-0',
+        uid: 'replacement',
+        creationTimestamp: instant(380),
+      })
+      resource.items.push(other)
+    }
+    if (path.endsWith('/api/v1/query_range')) {
+      const end = Number(params.end)
+      const sample = (pod, labels, value) => ({
+        metric: { namespace: 'shop', pod, ...labels },
+        values: [
+          [end - 510, '999'],
+          [end - 120, String(value)],
+          [end - 30, String(value)],
+        ],
+      })
+      const denominator = params.query.includes('cfs_periods_total')
+      return {
+        status: 'success',
+        data: {
+          resultType: 'matrix',
+          result: [
+            sample('web-pod', { uid: 'pod-uid' }, denominator ? 8 : 2),
+            sample('web-pod', {}, 999),
+            sample('web-pod', { uid: 'old' }, 999),
+            sample('db-0', { pod_uid: 'former' }, 999),
+            sample('db-0', {}, denominator ? 2 : 1),
+            sample('web-pod', { namespace: 'other' }, 999),
+            sample('other', {}, 999),
+          ],
+        },
+      }
+    }
+    return resource
+  })
+  const report = await run('investigate', target)
+  const history = (unit) =>
+    report.series.find((s) => s.unit === unit).points.map((p) => p[1])
+  assert.deepEqual(history('cores'), [2, 3])
+  assert.deepEqual(history('bytes'), [3, 3])
+  assert.deepEqual(history('%'), [25, 30])
+  const peak = report.timeline.find((r) => r.type === 'throttle')
+  assert.match(peak.detail, /30.00%/)
+  assert.match(report.warnings.join(' '), /lifetimes/)
+  assert.ok(
+    requests
+      .filter((r) => r.path.endsWith('query_range'))
+      .every((r) => r.params.query.includes('by (namespace,pod,uid,pod_uid')),
+  )
+})
+
+test('missing pod birth and UID are not evidence of identity', async (t) => {
+  const { run } = await fixture(t, (row) => {
+    const resource = objects(row)
+    if (row.path === '/api/v1/namespaces/shop/pods')
+      delete resource.items[0].metadata.creationTimestamp
+    if (row.path.endsWith('query_range'))
+      return {
+        status: 'success',
+        data: {
+          resultType: 'matrix',
+          result: [
+            {
+              metric: { pod: 'web-pod' },
+              values: [[row.params.end - 90, '999']],
+            },
+          ],
+        },
+      }
+    if (row.path.endsWith('/select/logsql/query'))
+      return JSON.stringify({
+        _time: instant(10),
+        _msg: 'old log',
+        pod: 'web-pod',
+        namespace: 'shop',
+      })
+    return resource
+  })
+  const report = await run('investigate', target)
+  assert.deepEqual(report.series, [])
+  assert.equal(report.pods[0].cpu, null)
+  assert.doesNotMatch(JSON.stringify(report.timeline), /old log|Peak CPU/)
+})
+
+test('single pod investigations scope metrics and events by identity', async (t) => {
+  const { run, requests } = await fixture(t, (row) => {
+    if (row.path.endsWith('/pods/web-pod')) {
+      if (row.path.includes('metrics.k8s.io'))
+        return {
+          metadata: { name: 'web-pod', uid: 'replaced' },
+          timestamp: instant(1),
+          containers: [{ usage: { cpu: '999' } }],
+        }
+      return objects({ path: '/api/v1/namespaces/shop/pods' }).items[0]
+    }
+    return objects(row)
+  })
+  const report = await run('investigate', {
+    name: 'web-pod',
+    uid: 'pod-uid',
+    kind: 'Pod',
+  })
+  assert.equal(report.pods[0].cpu, null)
+  assert.equal(
+    requests.find((r) => r.path.endsWith('/events')).params.fieldSelector,
+    'involvedObject.uid=pod-uid',
+  )
+  assert.ok(!requests.some((r) => r.path.endsWith('/pods')))
+})
+
+test('API reachability, metric descriptors and real samples are distinguished', async (t) => {
+  const { run } = await fixture(t, ({ path }) => {
+    if (path.endsWith('/metrics'))
+      return '# HELP requests_total counter\n# TYPE requests_total counter\n'
+    if (path.endsWith('/metrics/cadvisor'))
+      return '# HELP cpu_total counter\ncpu_total{pod="demo"} 0\n'
+    if (path.includes('metrics.k8s.io'))
+      return { items: [{ metadata: { name: 'missing' }, containers: [] }] }
+    if (path.endsWith('/select/logsql/query')) return ''
+    if (path.endsWith('/select/jaeger/api/services')) return { data: [] }
+  })
+  const { sources } = await run('discover')
+  for (const id of [
+    'nodeExporter',
+    'kubeStateMetrics',
+    'metricsServer',
+    'victoriaLogs',
+    'victoriaTraces',
+  ]) {
+    const source = sources.find((s) => s.id === id)
+    assert.equal(source.reachable, true)
+    assert.equal(source.hasSamples, false)
+    assert.equal(source.status, 'empty')
+  }
+  assert.equal(sources.find((s) => s.id === 'kubelet').hasSamples, true)
 })

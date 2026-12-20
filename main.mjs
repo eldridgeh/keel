@@ -14,12 +14,12 @@ async function route(a, orca, remember) {
     case 'settings':
       return (await orca.host.call('storage.get', { key }))?.value ?? {}
     case 'save': {
+      if (remember) await remember(a)
       const { config, context, namespace, kind, name, ns, theme, uid } = a
       await orca.host.call('storage.set', {
         key,
         value: { config, context, namespace, kind, name, ns, theme, uid },
       })
-      if (remember) await remember(a)
       await orca.host
         .call('statusBar.update', {
           id: 'cluster',

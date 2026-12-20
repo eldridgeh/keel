@@ -7,6 +7,9 @@ const versioned = [...named, 'objectVersion']
 const string = (description) => ({ type: 'string', description })
 export const fields = {
   objectVersion: string('Exact metadata.resourceVersion from the last read.'),
+  definitionVersion: string(
+    'Exact CRD resourceVersion returned by objects.schema.',
+  ),
   schedule: string('Cron schedule expression.'),
   suspend: { type: 'boolean', description: 'Suspend or resume execution.' },
   includeValues: {
@@ -20,7 +23,9 @@ export const fields = {
   schemaVersion: string(
     'Served version name of the CRD, e.g. v1. Defaults to its storage version.',
   ),
-  fieldPath: string('JSON Pointer to a field, e.g. /spec/replicas.'),
+  fieldPath: string(
+    'JSON Pointer, e.g. /spec/rules/0/name. Use /- to append to an array, or an existing index to replace or remove an item.',
+  ),
   fieldJson: string('JSON-encoded field value. Quote strings as JSON strings.'),
   removeField: {
     type: 'boolean',
@@ -41,45 +46,53 @@ export const tools = [
     'objects.jobs',
     'Inspect a Job and its retained pods, or a CronJob and its retained Jobs.',
     named,
+    ['uid'],
   ],
   [
     'objects.schedule',
     'Change CronJob schedule or suspend/resume a Job or CronJob. Suspending a Job terminates its active pods.',
     versioned,
-    ['schedule', 'suspend'],
+    ['schedule', 'suspend', 'uid'],
     true,
   ],
   [
     'objects.retry',
     'Start a new Job from a CronJob or a retained Job template. Returns its name.',
     named,
-    ['jobName', 'uid'],
+    ['jobName', 'uid', 'objectVersion'],
     true,
   ],
   [
     'objects.data',
     'Read ConfigMap or Secret keys, sizes and resource version. Omit values unless requested.',
     named,
-    ['includeValues'],
+    ['includeValues', 'uid'],
   ],
   [
     'objects.updateData',
     'Update individual ConfigMap or Secret keys with an optimistic concurrency check.',
     [...versioned, 'dataChanges'],
-    ['preview'],
+    ['preview', 'uid'],
     true,
   ],
   [
     'objects.schema',
     'Read a custom resource definition’s versioned schema, printer columns and selected instance fields.',
     named,
-    ['schemaVersion'],
+    ['schemaVersion', 'uid'],
   ],
   [
     'objects.updateField',
     'Set or remove a custom resource field, optionally previewing it against the API server.',
     [...versioned, 'fieldPath'],
-    ['fieldJson', 'removeField', 'preview'],
+    [
+      'fieldJson',
+      'removeField',
+      'preview',
+      'uid',
+      'schemaVersion',
+      'definitionVersion',
+    ],
     true,
   ],
 ]
@@ -112,9 +125,15 @@ async function selected(a, group, kinds) {
     throw Error('Select a ' + kinds.join(' or ') + '.')
   const path = pathFor(d, a.namespace, a.name)
   const obj = await api(a, path)
-  if (a.uid && a.uid !== obj.metadata.uid)
-    throw Error('This object was replaced. Refresh the view.')
+  verifyIdentity(a, obj)
   return { path, obj }
+}
+
+function verifyIdentity(a, obj) {
+  if (a.uid && a.uid !== obj.metadata.uid)
+    throw Error(
+      'This object was replaced. Reopen it to review the new resource.',
+    )
 }
 
 function version(a, obj) {
@@ -247,6 +266,7 @@ function runSummary({ kind, metadata: m, status: s = {}, spec }) {
     kind,
     name: m.name,
     uid: m.uid,
+    objectVersion: m.resourceVersion,
     state,
     created: m.creationTimestamp,
     started: s.startTime,
@@ -303,12 +323,16 @@ async function schedule(a) {
   }
   if (!Object.keys(spec).length)
     throw Error('Provide a schedule or suspension state.')
-  await patch(a, path, { metadata: { resourceVersion: a.objectVersion }, spec })
+  await patch(a, path, {
+    metadata: { resourceVersion: a.objectVersion },
+    spec,
+  })
   return obj.kind + ' updated'
 }
 
 async function retry(a) {
   const { obj } = await jobSource(a)
+  if (a.objectVersion != null) version(a, obj)
   const jobName =
     a.jobName ||
     a.name.slice(0, 48).replace(/[-.]+$/, '') + '-' + randomUUID().slice(0, 8)
@@ -354,7 +378,11 @@ async function retry(a) {
       },
     }),
   }
-  const d = await resource({ ...a, kind: 'jobs.batch', apiVersion: 'batch/v1' })
+  const d = await resource({
+    ...a,
+    kind: 'jobs.batch',
+    apiVersion: 'batch/v1',
+  })
   const result = await api(a, pathFor(d, a.namespace), {
     method: 'POST',
     body: { apiVersion: 'batch/v1', kind: 'Job', metadata, spec },
@@ -387,6 +415,7 @@ async function data(a) {
     }
     return {
       kind: obj.kind,
+      uid: obj.metadata.uid,
       type: obj.type,
       immutable: !!obj.immutable,
       objectVersion: obj.metadata.resourceVersion,
@@ -484,6 +513,14 @@ async function schema(a) {
     namespace: '',
     name,
   })
+  if (definition) verifyIdentity(a, crd)
+  if (
+    a.definitionVersion &&
+    a.definitionVersion !== crd.metadata?.resourceVersion
+  )
+    throw Error(
+      'The custom resource definition has changed. Reopen the field to review its schema.',
+    )
   const versions = crd.spec.versions.filter((v) => v.served)
   const v = definition
     ? a.schemaVersion
@@ -491,8 +528,11 @@ async function schema(a) {
       : versions.find((v) => v.storage) || versions[0]
     : versions.find((v) => v.name === d.apiVersion.split('/')[1])
   if (!v) throw Error('No served schema for the selected version.')
+  if (!definition && a.schemaVersion && a.schemaVersion !== v.name)
+    throw Error('The selected API version has changed. Reopen the field.')
   const result = {
     resource: name,
+    definitionVersion: crd.metadata?.resourceVersion,
     kind: crd.spec.names.kind,
     apiVersion: crd.spec.group + '/' + v.name,
     versions: versions.map((x) => x.name),
@@ -508,6 +548,8 @@ async function schema(a) {
   }
   const path = pathFor(d, a.namespace, a.name)
   const obj = await api(a, path)
+  verifyIdentity(a, obj)
+  result.uid = obj.metadata.uid
   result.objectVersion = obj.metadata.resourceVersion
   result.values = Object.fromEntries(
     Object.entries(obj).filter(([key]) => !omitted.includes(key)),
@@ -526,15 +568,35 @@ async function schema(a) {
   if (omitted.includes(tokens[0]) || tokens[0] === 'status')
     throw Error('Select a writable custom field.')
   let parent = obj
-  for (const token of tokens.slice(0, -1)) {
-    if (!object(parent) || !Object.hasOwn(parent, token))
-      throw Error('Create the parent object first.')
-    parent = parent[token]
+  let field = result.schema
+  let operation = a.removeField ? 'remove' : 'add'
+  for (const [i, token] of tokens.entries()) {
+    const last = i === tokens.length - 1
+    if (Array.isArray(parent)) {
+      // JSON Patch "add" at a numeric index inserts and shifts other items.
+      // Only /- appends. Explicit indices identify existing values.
+      if (token === '-' && last && !a.removeField) break
+      if (!/^(0|[1-9]\d*)$/.test(token) || Number(token) >= parent.length)
+        throw Error('Select an existing array index, or use /- to append.')
+      if (last && !a.removeField) operation = 'replace'
+      field = field?.items
+    } else {
+      if (!object(parent) || (!last && !Object.hasOwn(parent, token)))
+        throw Error('Create the parent object first.')
+      if (last && a.removeField && field?.required?.includes(token))
+        throw Error('Cannot remove a required field.')
+      field = Object.hasOwn(field?.properties || {}, token)
+        ? field.properties[token]
+        : field?.additionalProperties
+    }
+    if (field?.readOnly) throw Error('Select a writable custom field.')
+    if (!last) parent = parent[token]
   }
-  if (!object(parent)) throw Error('Edit the complete array or scalar field.')
-  const edit = a.removeField
-    ? { op: 'remove', path: a.fieldPath }
-    : { op: 'add', path: a.fieldPath, value: json(a.fieldJson) }
+  const edit = {
+    op: operation,
+    path: a.fieldPath,
+    ...(!a.removeField && { value: json(a.fieldJson) }),
+  }
   const response = await patch(a, path, [
     { op: 'test', path: '/metadata/resourceVersion', value: a.objectVersion },
     edit,

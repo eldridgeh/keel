@@ -18,6 +18,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react'
+import Wave from './Wave.jsx'
 import './Objects.css'
 
 const stamp = (v) => (v ? new Date(v).toLocaleString() : '—')
@@ -78,10 +79,20 @@ function Editor({
   disabled,
   scope,
   readOnly,
+  back,
+  large,
 }) {
   const ref = useRef(null)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  const scroll = useRef(0)
+  useLayoutEffect(() => {
+    setError('')
+    const pane = ref.current.querySelector('fieldset')
+    pane.scrollTop = back ? 0 : scroll.current
+    if (back)
+      ref.current.querySelector('[data-back]')?.focus({ preventScroll: true })
+  }, [title])
   useLayoutEffect(() => {
     const el = ref.current
     el.showModal()
@@ -91,6 +102,7 @@ function Editor({
   async function submit(e) {
     e.preventDefault()
     if (busy || disabled || readOnly) return
+    if (!back) scroll.current = ref.current.querySelector('fieldset').scrollTop
     setBusy(true)
     setError('')
     try {
@@ -103,16 +115,16 @@ function Editor({
   }
   return (
     <dialog
-      className="ko-dialog"
+      className={large ? 'ko-dialog ko-large' : 'ko-dialog'}
       ref={ref}
       aria-label={title}
       onCancel={(e) => {
         e.preventDefault()
         e.stopPropagation()
-        if (!busy) close()
+        if (!busy) (back || close)()
       }}
     >
-      <form onSubmit={submit}>
+      <form onSubmit={submit} onInput={() => setError('')}>
         <div className="ko-bar">
           <h2>{title}</h2>
           <span className="grow" />
@@ -282,41 +294,55 @@ function Scaling({ result, scope, openResource }) {
   ))
 }
 
-function Jobs({ result: r, scope, call, openResource, done }) {
+function Jobs({ result: r, scope, call, openResource, done, publish }) {
   const [edit, setEdit] = useState(null)
   const [schedule, setSchedule] = useState(r.schedule || '')
   const cron = r.kind === 'CronJob'
   const toggle = r.suspended ? 'Resume' : 'Suspend'
   function open(action, row) {
     setSchedule(r.schedule || '')
-    setEdit({ action, row })
+    // The action and its source are one snapshot. A later read may flip suspend.
+    const source = row || r
+    setEdit({
+      action,
+      source,
+      cron,
+      target: {
+        uid: source.uid,
+        objectVersion: source.objectVersion,
+        ...(row && { name: row.name, kind: 'jobs.batch' }),
+      },
+    })
   }
   const action = edit?.action
+  useEffect(() => {
+    publish?.({
+      kind: edit?.target.kind || scope.kind,
+      name: edit?.target.name || scope.name,
+      uid: edit?.target.uid || r.uid,
+      namespace: scope.namespace,
+      view: 'Job history',
+    })
+  }, [publish, edit, scope.kind, scope.name, scope.namespace, r.uid])
+  const scheduling = action === 'Suspend' || action === 'Resume'
   async function save() {
-    if (action === 'Schedule') {
+    const { source, target } = edit
+    if (action === 'Schedule' || scheduling) {
       await call({
         op: 'objects.schedule',
-        objectVersion: r.objectVersion,
-        schedule,
+        ...target,
+        ...(scheduling ? { suspend: action === 'Suspend' } : { schedule }),
       })
-      done('Schedule updated')
-    } else if (action === toggle) {
-      await call({
-        op: 'objects.schedule',
-        objectVersion: r.objectVersion,
-        suspend: !r.suspended,
-      })
-      done(r.kind + ' updated')
-    } else {
-      const { row } = edit
-      const result = await call({
-        op: 'objects.retry',
-        uid: row?.uid || r.uid,
-        ...(row ? { name: row.name, kind: 'jobs.batch' } : {}),
-      })
-      done('Job ' + result.name + ' created')
-      if (!cron) openResource('jobs.batch', result.name, scope.namespace)
+      done(
+        action === 'Schedule' ? 'Schedule updated' : source.kind + ' updated',
+      )
+      return
     }
+    if (action !== 'Retry' && action !== 'Run now')
+      throw Error('Choose a Job action.')
+    const created = await call({ op: 'objects.retry', ...target })
+    done('Job ' + created.name + ' created')
+    if (!edit.cron) openResource('jobs.batch', created.name, scope.namespace)
   }
   return (
     <section className="ko-part">
@@ -430,7 +456,9 @@ function Jobs({ result: r, scope, call, openResource, done }) {
       )}
       {edit && (
         <Editor
-          scope={scope}
+          scope={
+            edit.target.name ? { ...scope, name: edit.target.name } : scope
+          }
           title={action === 'Schedule' ? 'Edit schedule' : action}
           button={action === 'Schedule' ? 'Save schedule' : action}
           save={save}
@@ -438,7 +466,7 @@ function Jobs({ result: r, scope, call, openResource, done }) {
           danger={action === 'Suspend'}
           disabled={
             action === 'Schedule' &&
-            (!schedule.trim() || schedule === r.schedule)
+            (!schedule.trim() || schedule.trim() === edit.source.schedule)
           }
         >
           {action === 'Schedule' ? (
@@ -449,22 +477,22 @@ function Jobs({ result: r, scope, call, openResource, done }) {
                 value={schedule}
                 onChange={(e) => setSchedule(e.target.value)}
               />
-              <small>{r.timeZone || 'Controller time zone'}</small>
+              <small>{edit.source.timeZone || 'Controller time zone'}</small>
             </label>
-          ) : action === toggle ? (
+          ) : scheduling ? (
             <p>
-              {cron
-                ? r.suspended
+              {edit.source.kind === 'CronJob'
+                ? action === 'Resume'
                   ? 'Resuming can start a missed execution immediately.'
                   : 'Future executions will pause. Running Jobs continue.'
-                : r.suspended
+                : action === 'Resume'
                   ? 'Resuming allows the Job controller to create pods again.'
                   : 'Suspending this Job terminates its active pods.'}
             </p>
           ) : (
             <p>
               Create a new Job using the template from{' '}
-              <strong>{edit.row?.name || scope.name}</strong>? Existing runs
+              <strong>{edit.target.name || scope.name}</strong>? Existing runs
               will continue.
             </p>
           )}
@@ -543,6 +571,7 @@ function KeyEditor({ entry, result, scope, close, call, done }) {
     }
     await call({
       op: 'objects.updateData',
+      uid: result.uid,
       objectVersion: result.objectVersion,
       dataChanges: JSON.stringify(patch),
     })
@@ -574,13 +603,14 @@ function KeyEditor({ entry, result, scope, close, call, done }) {
       }
       button={remove ? 'Remove key' : 'Save key'}
       danger={remove}
+      back={remove ? () => setRemove(false) : undefined}
     >
       {remove ? (
         <>
           <p>
             Remove <strong>{entry.key}</strong> from {result.kind}?
           </p>
-          <button type="button" onClick={() => setRemove(false)}>
+          <button type="button" data-back onClick={() => setRemove(false)}>
             Keep editing
           </button>
         </>
@@ -666,7 +696,7 @@ function Data(props) {
         <button
           className="primary"
           disabled={r.immutable}
-          onClick={() => setEditing({})}
+          onClick={() => setEditing({ result: r })}
         >
           <Plus size={icon} />
           Add key
@@ -681,7 +711,7 @@ function Data(props) {
           <button
             className="ko-open"
             key={entry.key}
-            onClick={() => setEditing({ entry })}
+            onClick={() => setEditing({ entry, result: r })}
           >
             <FileKey2 size={icon} className="blue" />
             <span className="grow">
@@ -697,129 +727,429 @@ function Data(props) {
         <Empty>{q ? 'No matching keys' : 'No keys yet'}</Empty>
       )}
       {editing && (
-        <KeyEditor
-          {...props}
-          entry={editing.entry}
-          close={() => setEditing(null)}
-        />
+        <KeyEditor {...props} {...editing} close={() => setEditing(null)} />
       )}
     </section>
   )
 }
 
+// Only materialize required properties on a new object. Optional defaults are
+// left to the API server until the user explicitly adds that field.
+const has = (obj, key) => obj != null && Object.hasOwn(obj, key)
+const childSchema = (s, key) =>
+  has(s.properties, key)
+    ? s.properties[key]
+    : typeof s.additionalProperties === 'object'
+      ? s.additionalProperties
+      : {}
+const fieldType = (s, value) =>
+  s['x-kubernetes-int-or-string']
+    ? typeof value === 'number'
+      ? 'integer'
+      : 'string'
+    : s.type ||
+      (s.properties || s.additionalProperties
+        ? 'object'
+        : s.items || Array.isArray(value)
+          ? 'array'
+          : typeof value)
+const pretty = (v) => JSON.stringify(v, null, 2)
+function initialValue(s) {
+  if (s.default !== undefined) return s.default
+  if (s.enum?.length) return s.enum[0]
+  switch (fieldType(s)) {
+    case 'object':
+      return Object.fromEntries(
+        (s.required || []).map((k) => [k, initialValue(childSchema(s, k))]),
+      )
+    case 'array':
+      return []
+    case 'boolean':
+      return false
+    default:
+      return ''
+  }
+}
+function validateValue(s, v, label) {
+  if (v === null && s.nullable) return
+  if (s.enum && !s.enum.some((choice) => pretty(choice) === pretty(v)))
+    throw Error(label + ' needs one of the listed values.')
+  const type = fieldType(s, v)
+  if (type === 'number' || type === 'integer') {
+    if (!Number.isFinite(v) || (type === 'integer' && !Number.isSafeInteger(v)))
+      throw Error(
+        label +
+          (type === 'integer' ? ' needs a whole number.' : ' needs a number.'),
+      )
+    if (v < s.minimum || v > s.maximum)
+      throw Error(label + ' is outside the allowed range.')
+  } else if (type === 'array' && Array.isArray(v)) {
+    v.forEach((item, i) => validateValue(s.items || {}, item, label + '/' + i))
+  } else if (
+    type === 'object' &&
+    v &&
+    typeof v === 'object' &&
+    !Array.isArray(v)
+  ) {
+    for (const k of s.required || []) {
+      if (!has(v, k)) throw Error(label + '/' + k + ' is required.')
+    }
+    for (const [k, item] of Object.entries(v))
+      validateValue(childSchema(s, k), item, label + '/' + k)
+  } else if (
+    (s.type || s['x-kubernetes-int-or-string']) &&
+    (v === null || typeof v !== type || Array.isArray(v))
+  ) {
+    throw Error(label + ' needs a value of type ' + type + '.')
+  }
+}
+function Fields({ schema: s, value, change, label }) {
+  const [name, setName] = useState('')
+  const type = fieldType(s, value)
+  const choices = s.enum || (type === 'boolean' ? [false, true] : null)
+  const mixed = s['x-kubernetes-int-or-string']
+  const [numeric, setNumeric] = useState(type === 'integer')
+  useEffect(() => {
+    if (mixed && value !== '') setNumeric(typeof value === 'number')
+  }, [mixed, value])
+  function row(k, spec, v, update, remove) {
+    const title = Array.isArray(value) ? 'Item ' + (k + 1) : k
+    return (
+      <div className="ko-field" key={k} role="group" aria-label={title}>
+        <div className="ko-bar">
+          <strong className="grow">{title}</strong>
+          <small>
+            {spec.type ||
+              (spec['x-kubernetes-int-or-string'] ? 'integer or text' : '')}
+          </small>
+          {remove && !spec.readOnly && (
+            <Icon label={'Remove ' + title} icon={Trash2} onClick={remove} />
+          )}
+        </div>
+        {spec.description && (
+          <small className="ko-desc" title={spec.description}>
+            {spec.description}
+          </small>
+        )}
+        {spec.readOnly ? (
+          <pre>{pretty(v)}</pre>
+        ) : (
+          <Fields label={title} schema={spec} value={v} change={update} />
+        )}
+      </div>
+    )
+  }
+  function control() {
+    if (choices)
+      return (
+        <select
+          aria-label={label}
+          value={JSON.stringify(value)}
+          onChange={(e) => change(JSON.parse(e.target.value))}
+        >
+          {choices.map((v) => (
+            <option key={JSON.stringify(v)} value={JSON.stringify(v)}>
+              {showValue(v)}
+            </option>
+          ))}
+        </select>
+      )
+    if (type === 'array' && Array.isArray(value)) {
+      const items = s.items || {}
+      return (
+        <>
+          {value.map((v, i) =>
+            row(
+              i,
+              items,
+              v,
+              (next) => change(value.with(i, next)),
+              value.length <= (s.minItems || 0)
+                ? null
+                : () => change(value.filter((_, j) => i !== j)),
+            ),
+          )}
+          <button
+            type="button"
+            disabled={value.length >= s.maxItems}
+            onClick={() => change([...value, initialValue(items)])}
+          >
+            <Plus size={icon} /> Add item
+          </button>
+        </>
+      )
+    }
+    if (
+      type === 'object' &&
+      value &&
+      typeof value === 'object' &&
+      !Array.isArray(value)
+    ) {
+      const keys = [...new Set([...Object.keys(value), ...(s.required || [])])]
+      const optional = Object.keys(s.properties || {}).filter(
+        (k) => !keys.includes(k) && !s.properties[k].readOnly,
+      )
+      const add = (k) =>
+        change({ ...value, [k]: initialValue(childSchema(s, k)) })
+      const allowKeys =
+        s.additionalProperties ||
+        s['x-kubernetes-preserve-unknown-fields'] ||
+        (!s.properties && s.additionalProperties !== false)
+      return (
+        <>
+          {keys.map((k) => {
+            const spec = childSchema(s, k)
+            return row(
+              k,
+              spec,
+              has(value, k) ? value[k] : undefined,
+              (next) => change({ ...value, [k]: next }),
+              s.required?.includes(k)
+                ? null
+                : () => {
+                    const next = { ...value }
+                    delete next[k]
+                    change(next)
+                  },
+            )
+          })}
+          {optional.length > 0 && (
+            <select
+              aria-label="Add field"
+              value=""
+              onChange={(e) => add(e.target.value)}
+            >
+              <option value="" disabled>
+                Add a field…
+              </option>
+              {optional.map((k) => (
+                <option key={k} value={k}>
+                  {k}
+                </option>
+              ))}
+            </select>
+          )}
+          {allowKeys && (
+            <div className="ko-bar">
+              <input
+                className="grow"
+                aria-label="New field name"
+                placeholder="New field name"
+                value={name}
+                onChange={(e) => setName(e.target.value)}
+              />
+              <button
+                type="button"
+                disabled={
+                  !name || has(value, name) || childSchema(s, name).readOnly
+                }
+                onClick={() => {
+                  add(name)
+                  setName('')
+                }}
+              >
+                <Plus size={icon} /> Add field
+              </button>
+            </div>
+          )}
+          {!keys.length && !optional.length && !allowKeys && (
+            <small>No writable fields declared.</small>
+          )}
+        </>
+      )
+    }
+    const number = mixed ? numeric : type === 'integer' || type === 'number'
+    return (
+      <>
+        {mixed && (
+          <select
+            aria-label={label + ' type'}
+            value={numeric ? 'integer' : 'string'}
+            onChange={(e) => {
+              const asNumber = e.target.value === 'integer'
+              setNumeric(asNumber)
+              change(
+                asNumber
+                  ? /^-?\d+$/.test(value)
+                    ? Number(value)
+                    : ''
+                  : String(value),
+              )
+            }}
+          >
+            <option value="string">Text</option>
+            <option value="integer">Integer</option>
+          </select>
+        )}
+        {number ? (
+          <input
+            type="number"
+            min={s.minimum}
+            max={s.maximum}
+            step={type === 'integer' || mixed ? 1 : 'any'}
+            aria-label={label}
+            value={value ?? ''}
+            required
+            onChange={(e) =>
+              change(e.target.value === '' ? '' : e.target.valueAsNumber)
+            }
+          />
+        ) : (
+          <textarea
+            rows={2}
+            aria-label={label}
+            spellCheck={false}
+            value={value ?? ''}
+            onChange={(e) => change(e.target.value)}
+          />
+        )}
+      </>
+    )
+  }
+  return (
+    <div className="ko-fields">
+      {s.nullable && (
+        <label className="ko-check">
+          <input
+            type="checkbox"
+            checked={value === null}
+            onChange={(e) =>
+              change(
+                e.target.checked
+                  ? null
+                  : initialValue({
+                      ...s,
+                      default: s.default ?? undefined,
+                      enum: s.enum?.filter((v) => v !== null),
+                    }),
+              )
+            }
+          />
+          Set to null
+        </label>
+      )}
+      {value !== null && control()}
+    </div>
+  )
+}
 function FieldEditor({ field: f, result, scope, close, call, done }) {
   const { schema: s, value, path } = f
-  const choices = s.enum || (s.type === 'boolean' ? [false, true] : null)
-  const plain =
-    !choices &&
-    value !== null &&
-    s.type === 'string' &&
-    !s['x-kubernetes-int-or-string']
-  const [raw, setRaw] = useState(() =>
-    plain
-      ? (value ?? s.default ?? '')
-      : (JSON.stringify(
-          value === undefined ? s.default : value,
-          null,
-          choices ? 0 : 2,
-        ) ?? ''),
+  const [draft, setDraft] = useState(() =>
+    value === undefined ? initialValue(s) : value,
   )
+  const [raw, setRaw] = useState(null)
   const [remove, setRemove] = useState(false)
-  const [review, setReview] = useState(false)
-  const input = {
-    op: 'objects.updateField',
-    objectVersion: result.objectVersion,
-    fieldPath: encodePath(path),
-    removeField: remove,
-    fieldJson: plain ? JSON.stringify(raw) : raw,
+  const [review, setReview] = useState(null)
+  const [error, setError] = useState('')
+  const fieldPath = encodePath(path)
+  const structured = ['array', 'object'].includes(fieldType(s, draft))
+  function readDraft() {
+    if (raw === null) return draft
+    try {
+      return JSON.parse(raw)
+    } catch {
+      throw Error('Enter a valid JSON value.')
+    }
+  }
+  function switchEditor() {
+    setError('')
+    if (raw === null) return setRaw(pretty(draft))
+    try {
+      const next = readDraft()
+      validateValue(s, next, fieldPath)
+      setDraft(next)
+      setRaw(null)
+    } catch (e) {
+      setError(message(e))
+    }
   }
   async function save() {
-    if (!remove) {
-      let parsed
-      try {
-        parsed = JSON.parse(input.fieldJson)
-      } catch {
-        throw Error('Enter a valid JSON value.')
-      }
-      if (
-        (s.type === 'number' || s.type === 'integer') &&
-        typeof parsed === 'number'
-      ) {
-        if (s.type === 'integer' && !Number.isInteger(parsed))
-          throw Error('Enter a whole number.')
-        if (parsed < s.minimum || parsed > s.maximum)
-          throw Error('Value is outside the allowed range.')
-      }
+    if (review) {
+      await call({ ...review, preview: false })
+      done('Field updated')
+      return
     }
-    await call({ ...input, preview: !review })
-    if (!review) {
-      setReview(true)
-      return false
+    const next = remove ? undefined : readDraft()
+    if (!remove) validateValue(s, next, fieldPath)
+    const request = {
+      op: 'objects.updateField',
+      uid: result.uid,
+      objectVersion: result.objectVersion,
+      definitionVersion: result.definitionVersion,
+      schemaVersion: result.apiVersion.split('/')[1],
+      fieldPath,
+      removeField: remove,
+      fieldJson: pretty(next),
     }
-    done('Field updated')
+    await call({ ...request, preview: true })
+    setReview(request)
+    return false
   }
+  const back = () => setReview(null)
   return (
     <Editor
       scope={scope}
+      large={structured}
       title={review ? 'Review field' : 'Edit field'}
       button={review ? (remove ? 'Remove field' : 'Save field') : 'Validate'}
       close={close}
+      back={review ? back : undefined}
       save={save}
       danger={review && remove}
-      disabled={!plain && !raw && !remove}
     >
-      <strong className="code">{input.fieldPath}</strong>
+      <strong className="code">{fieldPath}</strong>
       <small>{s.description || s.type || 'JSON value'}</small>
       {review ? (
         <>
           <small className="green">Validated by the Kubernetes API</small>
-          <pre>
-            {showValue(value)}
-            {'\n→ '}
-            {remove ? 'Remove field' : plain ? raw : input.fieldJson}
-          </pre>
-          <button type="button" onClick={() => setReview(false)}>
+          <strong>Current value</strong>
+          <pre>{pretty(value) ?? 'Unset'}</pre>
+          <strong>Proposed change</strong>
+          <pre>{remove ? 'Remove field' : review.fieldJson}</pre>
+          <button type="button" data-back onClick={back}>
             Back to edit
           </button>
         </>
       ) : (
         <>
-          {choices ? (
-            <select
-              aria-label="Field value"
-              data-first
-              disabled={remove}
-              value={raw}
-              onChange={(e) => setRaw(e.target.value)}
-            >
-              <option value="">Choose a value</option>
-              {choices.map((v) => (
-                <option key={JSON.stringify(v)} value={JSON.stringify(v)}>
-                  {showValue(v)}
-                </option>
-              ))}
-            </select>
-          ) : (
-            <label>
-              {plain ? 'Text' : 'JSON value'}
+          <div className="ko-bar">
+            <button type="button" disabled={remove} onClick={switchEditor}>
+              {raw === null ? 'Edit JSON' : 'Use form'}
+            </button>
+            {value !== undefined && !f.required && (
+              <label className="ko-check">
+                <input
+                  type="checkbox"
+                  checked={remove}
+                  onChange={(e) => setRemove(e.target.checked)}
+                />
+                Remove this field
+              </label>
+            )}
+          </div>
+          {!remove &&
+            (raw === null ? (
+              <Fields
+                schema={s}
+                value={draft}
+                label="Field value"
+                change={setDraft}
+              />
+            ) : (
               <textarea
-                data-first
+                aria-label="JSON value"
                 spellCheck={false}
-                disabled={remove}
                 value={raw}
-                onChange={(e) => setRaw(e.target.value)}
+                onChange={(e) => {
+                  setRaw(e.target.value)
+                  setError('')
+                }}
               />
-            </label>
-          )}
-          {value !== undefined && !f.required && (
-            <label className="ko-check">
-              <input
-                type="checkbox"
-                checked={remove}
-                onChange={(e) => setRemove(e.target.checked)}
-              />
-              Remove this field
-            </label>
+            ))}
+          {error && !remove && (
+            <small role="alert" className="ko-alert">
+              {error}
+            </small>
           )}
         </>
       )}
@@ -833,10 +1163,12 @@ function Schema(props) {
   const [query, setQuery] = useState('')
   const [field, setField] = useState(null)
   let schema = r.schema,
-    values = r.values
+    values = r.values,
+    readOnly = r.definition
   for (const key of path) {
-    schema = schema?.properties?.[key] || schema?.additionalProperties || {}
-    values = values?.[key]
+    schema = childSchema(schema, key)
+    readOnly ||= schema.readOnly
+    values = has(values, key) ? values[key] : undefined
   }
   const keys = [
     ...new Set([
@@ -898,17 +1230,16 @@ function Schema(props) {
       </small>
       {keys.length ? (
         keys.map((key) => {
-          const s =
-            schema?.properties?.[key] || schema?.additionalProperties || {}
-          const value = values?.[key]
+          const s = childSchema(schema, key)
+          const value = has(values, key) ? values[key] : undefined
           const nested =
             s.properties ||
             (value && typeof value === 'object' && !Array.isArray(value))
           const required = schema?.required?.includes(key)
           const next = [...path, key]
-          const canEdit = !r.definition && next[0] !== 'status' && !s.readOnly
+          const canEdit = !readOnly && next[0] !== 'status' && !s.readOnly
           const edit = () =>
-            setField({ schema: s, value, path: next, required })
+            setField({ schema: s, value, path: next, required, result: r })
           const row = (
             <>
               <span className="grow">
@@ -924,9 +1255,12 @@ function Schema(props) {
                   <span className="ko-preview code">
                     {value === undefined
                       ? 'Unset'
-                      : nested
-                        ? Object.keys(value || {}).length + ' fields'
-                        : showValue(value)}
+                      : Array.isArray(value)
+                        ? value.length +
+                          (value.length === 1 ? ' item' : ' items')
+                        : nested
+                          ? Object.keys(value || {}).length + ' fields'
+                          : showValue(value)}
                   </span>
                 )}
                 {s.enum && (
@@ -963,7 +1297,12 @@ function Schema(props) {
         <Empty>{query ? 'No matching fields' : 'No fields declared'}</Empty>
       )}
       {field && (
-        <FieldEditor {...props} field={field} close={() => setField(null)} />
+        <FieldEditor
+          {...props}
+          field={field}
+          result={field.result}
+          close={() => setField(null)}
+        />
       )}
     </section>
   )
@@ -998,6 +1337,7 @@ function Panel(props) {
   const [state, setState] = useState('loading')
   const [nonce, reload] = useState(0)
   const [version, setVersion] = useState('')
+  const uid = useRef(props.obj?.metadata.uid).current
   const callback = useRef(call)
   callback.current = call
   const View = views[mode]
@@ -1011,6 +1351,7 @@ function Panel(props) {
     callback
       .current({
         op: 'objects.' + mode,
+        ...(mode !== 'scaling' && { uid }),
         ...(mode === 'data' && { includeValues: true }),
         ...(version && { schemaVersion: version }),
       })
@@ -1067,11 +1408,15 @@ function Panel(props) {
       </div>
       <div className="ko-content" aria-busy={state === 'loading'}>
         {result ? (
-          <View {...props} result={result} done={done} load={load} />
+          <div inert={state === 'loading'}>
+            <View {...props} result={result} done={done} load={load} />
+          </div>
+        ) : state === 'loading' ? (
+          <Wave label="Reading data" />
         ) : (
           <Empty>
-            {state === 'loading' ? 'Reading cluster…' : 'Unavailable'}
-            {state === 'error' && <button onClick={() => load()}>Retry</button>}
+            Unavailable
+            <button onClick={() => load()}>Retry</button>
           </Empty>
         )}
         {result && state === 'error' && (

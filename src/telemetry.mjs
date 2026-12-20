@@ -1,7 +1,7 @@
 import { api } from './client.mjs'
 
 // All network access stays on the selected Kubernetes connection. An endpoint
-// is a lookup key in the current Service list, never a URL or path from a caller.
+// is a verified Service and TCP port, never a URL or path from a caller.
 const providers = {
   nodeExporter: ['Node Exporter', /(?:^|-)node-?exporter(?:-|$)/, [9100]],
   kubeStateMetrics: [
@@ -69,9 +69,12 @@ async function optional(warnings, label, task, fallback) {
   }
 }
 
-async function list(a, path, firstPage = false) {
+async function list(a, path, firstPage = false, params = {}) {
   const signal = timeout()
-  const query = new URLSearchParams({ limit: firstPage ? '1' : '500' })
+  const query = new URLSearchParams({
+    limit: firstPage ? '1' : '500',
+    ...params,
+  })
   const items = []
   for (;;) {
     const page = await api(a, path + '?' + query, { signal })
@@ -85,20 +88,44 @@ async function list(a, path, firstPage = false) {
 async function services(a) {
   const warnings = []
   let items, error, metricsService
-  try {
-    items = await list(a, '/api/v1/services')
-  } catch (e) {
-    const namespace = a.endpoint
-      ? validName(a.endpoint.split('/')[0], 'endpoint namespace')
-      : a.namespace
-    if (!denied(e) || !namespace) throw e
-    error = e
-    items = await list(a, core({ namespace }) + '/services')
-    warnings.push(
-      'Cluster-wide Service access denied. Discovery is limited to ' +
-        namespace +
-        '.',
+  const override = {
+    'telemetry.logs': 'victoriaLogs',
+    'telemetry.traces': 'victoriaTraces',
+    'telemetry.range': a.source,
+    'telemetry.investigate': a.source,
+    'telemetry.samples': a.source,
+  }[a.op]
+  if (a.endpoint) {
+    const match = /^([a-z0-9-]+)\/([a-z0-9-]+):(\d+)$/.exec(a.endpoint)
+    if (!match) throw Error('Expected a namespace/service:port endpoint.')
+    const [, namespace, name, port] = match
+    count(+port, 65535)
+    const path = core({ namespace }) + '/services'
+    try {
+      items = [await api(a, path + '/' + name, { signal: timeout() })]
+    } catch (e) {
+      if (!denied(e)) throw e
+      items = await list(a, path, false, {
+        fieldSelector: 'metadata.name=' + name,
+      })
+    }
+    items = items.filter(
+      (s) => s.metadata?.namespace === namespace && s.metadata.name === name,
     )
+  } else {
+    try {
+      items = await list(a, '/api/v1/services')
+    } catch (e) {
+      const namespace = a.namespace
+      if (!denied(e) || !namespace) throw e
+      error = e
+      items = await list(a, core({ namespace }) + '/services')
+      warnings.push(
+        'Cluster-wide Service access denied. Discovery is limited to ' +
+          namespace +
+          '.',
+      )
+    }
   }
   const targets = []
   for (const { metadata: m, spec } of items) {
@@ -106,11 +133,22 @@ async function services(a) {
     const names = [
       m.name,
       m.labels?.['app.kubernetes.io/name'],
+      m.labels?.['app.kubernetes.io/component'],
+      m.labels?.['app.kubernetes.io/instance'],
       m.labels?.app,
-    ].filter(Boolean)
+      spec.selector?.['app.kubernetes.io/name'],
+      spec.selector?.app,
+    ]
+      .filter(Boolean)
+      .map((name) => name.toLowerCase())
     if (names.some((name) => /(?:^|-)metrics-server(?:-|$)/.test(name)))
       metricsService = m.namespace + '/' + m.name
-    const ports = spec.ports.filter((p) => !p.protocol || p.protocol === 'TCP')
+    const ports = spec.ports.filter(
+      (p) =>
+        (!p.protocol || p.protocol === 'TCP') &&
+        (!a.endpoint ||
+          a.endpoint === m.namespace + '/' + m.name + ':' + p.port),
+    )
     const candidates = []
     for (const [id, [, pattern, defaults]] of Object.entries(providers)) {
       if (!names.some((s) => pattern.test(s))) continue
@@ -130,7 +168,9 @@ async function services(a) {
         const web = ports.find(
           (p) =>
             [80, 443].includes(p.port) ||
-            /^(?:https?|web)(?:-metrics|-web)?$/.test(p.name),
+            /^(?:https?|web|metrics)(?:-|$)/.test(p.name) ||
+            /^(?:https?|web)(?:-|$)/.test(p.targetPort) ||
+            ['http', 'https'].includes(p.appProtocol),
         )
         if (web)
           candidates.push({
@@ -140,7 +180,12 @@ async function services(a) {
           })
       }
     }
-    const match = candidates.sort((x, y) => y.priority - x.priority)[0]
+    // Read-only overrides support custom chart names and port mappings while
+    // retaining Kubernetes authorization and the provider's fixed API routes.
+    const match =
+      a.endpoint && override && ports.length
+        ? { id: override, port: ports[0] }
+        : candidates.sort((x, y) => y.priority - x.priority)[0]
     if (!match) continue
     const { id, port } = match
     const name = validName(m.name, 'Service name')
@@ -213,7 +258,11 @@ function choose(catalog, id, endpoint, write = false) {
 }
 
 // Read bounded bodies, including chunked responses with no Content-Length.
-async function read(a, path, { text = false, probe = false, ...options } = {}) {
+export async function read(
+  a,
+  path,
+  { text = false, probe = false, exposition = false, ...options } = {},
+) {
   const stream = await api(a, path, {
     ...options,
     stream: true,
@@ -225,7 +274,13 @@ async function read(a, path, { text = false, probe = false, ...options } = {}) {
     data += chunk
     if (data.length > 12 * 1024 * 1024)
       throw Error('Monitoring response too large. Narrow the query.')
-    if (probe && text && data.includes('\n')) break
+    if (
+      probe &&
+      text &&
+      data.includes('\n') &&
+      (!exposition || sampleLine.test(data))
+    )
+      break
   }
   if (text) return data
   try {
@@ -240,6 +295,7 @@ const logPath = '/select/logsql/query'
 const am = '/api/v2'
 const nodePath = (node) =>
   '/api/v1/nodes/' + validName(node, 'node') + '/proxy/metrics'
+const sampleLine = /^[a-zA-Z_:][\w:]*(?:\{.*\})?\s+[-+\d.]/m
 function isExposition(body) {
   if (!/^(?:# (?:HELP|TYPE) |[a-zA-Z_:][\w:]*[{ ])/m.test(body))
     throw Error('Expected Prometheus metrics.')
@@ -247,33 +303,54 @@ function isExposition(body) {
 async function probe(a, { id, path }) {
   const opts = { probe: true }
   if (id === 'victoriaTraces') {
-    if (
-      !Array.isArray((await read(a, path + jaeger + '/services', opts))?.data)
-    )
+    const services = (await read(a, path + jaeger + '/services', opts))?.data
+    if (!Array.isArray(services))
       throw Error('Invalid Jaeger services response.')
+    return services.length > 0
   } else if (id === 'victoriaLogs') {
-    const data = await read(a, path + logPath + '?query=*&start=1s&limit=1', {
-      ...opts,
-      text: true,
-    })
+    const data = await read(
+      a,
+      path +
+        logPath +
+        param({ query: '* | fields _time', start: '1h', limit: 1 }),
+      {
+        ...opts,
+        text: true,
+      },
+    )
     if (data.trim()) JSON.parse(data.trim().split('\n')[0])
+    return !!data.trim()
   } else if (id === 'alertmanager') {
     if (!Array.isArray(await read(a, path + am + '/alerts', opts)))
       throw Error('Invalid alerts response.')
   } else if (id === 'prometheus' || id === 'victoriaMetrics') {
-    if (
-      (await read(a, path + '/api/v1/query?query=vector%281%29', opts))
-        ?.status !== 'success'
+    const query =
+      'count by (__name__) ({__name__=~"up|container_cpu_usage_seconds_total|container_memory_working_set_bytes|kube_pod_info|node_cpu_seconds_total"})'
+    const result = await read(
+      a,
+      path + '/api/v1/query' + param({ query, timeout: '5s' }),
+      opts,
     )
-      throw Error('Metrics query unavailable.')
-  } else isExposition(await read(a, path, { ...opts, text: true }))
+    if (result?.status !== 'success' || !Array.isArray(result.data?.result))
+      throw Error(result?.error || 'Metrics query unavailable.')
+    return result.data.result.some((r) => Number(r.value?.[1]) > 0)
+  } else {
+    const body = await read(a, path, { ...opts, text: true, exposition: true })
+    isExposition(body)
+    return sampleLine.test(body)
+  }
 }
 
-async function metrics(a, firstPage = false) {
+async function metrics(a, firstPage = false, pod = '') {
   for (const version of ['v1beta1', 'v1']) {
     const path = '/apis/metrics.k8s.io/' + version + nsPath(a) + '/pods'
     try {
-      return { path, items: await list(a, path, firstPage) }
+      return {
+        path,
+        items: pod
+          ? [await api(a, path + '/' + pod, { signal: timeout() })]
+          : await list(a, path, firstPage),
+      }
     } catch (e) {
       if (e.statusCode !== 404 || version === 'v1') throw e
     }
@@ -308,30 +385,60 @@ async function discover(a) {
         if (id === 'metricsServer') {
           const result = await metrics(a, true)
           row.endpoint = result.path
-          if (!result.items.length)
+          row.hasSamples = result.items.some((p) =>
+            p.containers?.some((c) => c.usage?.cpu || c.usage?.memory),
+          )
+          if (!row.hasSamples)
             row.detail = 'API reachable. No pod samples returned.'
         } else if (id === 'kubelet') {
           nodeNames = await nodes(a)
           if (!nodeNames.length) throw Error('No nodes available.')
           row.endpoint = nodeNames[0]
-          await probe(a, { id, path: nodePath(row.endpoint) + '/cadvisor' })
+          row.hasSamples = await probe(a, {
+            id,
+            path: nodePath(row.endpoint) + '/cadvisor',
+          })
           row.detail = 'Checked cAdvisor on ' + row.endpoint + '.'
         } else if (!matches.length) {
           if (catalog.error) throw catalog.error
           row.status = 'missing'
           row.detail = 'No matching Service discovered.'
         } else {
-          const target = matches[0]
-          await probe(a, {
-            id,
-            path:
-              target.path +
-              (['nodeExporter', 'kubeStateMetrics'].includes(id)
-                ? '/metrics'
-                : ''),
-          })
+          const checked = await Promise.allSettled(
+            matches.slice(0, 3).map((target) =>
+              probe(a, {
+                id,
+                path:
+                  target.path +
+                  (['nodeExporter', 'kubeStateMetrics'].includes(id)
+                    ? '/metrics'
+                    : ''),
+              }),
+            ),
+          )
+          const reachable = (r) => r.status === 'fulfilled'
+          let best = checked.findIndex((r) => reachable(r) && r.value !== false)
+          if (best < 0) best = checked.findIndex(reachable)
+          if (best < 0) throw checked[0].reason
+          row.endpoint = matches[best].endpoint
+          row.hasSamples = checked[best].value
           if (matches.length > 1)
-            row.detail = 'Checked the first of ' + matches.length + ' Services.'
+            row.detail =
+              'Checked ' +
+              checked.length +
+              ' of ' +
+              matches.length +
+              ' Services.'
+        }
+        if (row.hasSamples === false) {
+          row.status = 'empty'
+          row.detail ||=
+            'API reachable. ' +
+            (id === 'victoriaLogs'
+              ? 'No logs in the last hour.'
+              : id === 'victoriaTraces'
+                ? 'No trace services returned.'
+                : 'No current scrape or Kubernetes samples returned.')
         }
       } catch (e) {
         row.status = denied(e) ? 'denied' : 'error'
@@ -345,6 +452,7 @@ async function discover(a) {
           else if (denied(catalog.error)) row.status = 'denied'
         }
       }
+      row.reachable = ['ready', 'empty'].includes(row.status)
       return row
     }),
   )
@@ -416,17 +524,45 @@ async function samples(a) {
   return { endpoint, lines, warnings }
 }
 
-function metricTarget(catalog, a) {
-  const selected = catalog.targets.find((t) => t.endpoint === a.endpoint)
-  const source =
-    a.source ||
-    selected?.id ||
-    (catalog.targets.some((t) => t.id === 'victoriaMetrics')
-      ? 'victoriaMetrics'
-      : 'prometheus')
-  if (!['victoriaMetrics', 'prometheus'].includes(source))
+const stores = ['victoriaMetrics', 'prometheus']
+
+async function withMetrics(a, catalog, fetch) {
+  const { warnings, targets } = catalog
+  const selected = targets.find((t) => t.endpoint === a.endpoint)
+  const source = a.source || selected?.id
+  if (source && !stores.includes(source))
     throw Error('Choose Prometheus or VictoriaMetrics.')
-  return choose(catalog, source, a.endpoint)
+  if (a.endpoint) return fetch(choose(catalog, source, a.endpoint))
+  const candidates = (source ? [source] : stores).flatMap((id) =>
+    targets.filter((t) => t.id === id).slice(0, 3),
+  )
+  if (!candidates.length)
+    throw catalog.error || Error('No historical metrics Service available.')
+  let empty, failure
+  for (const [index, target] of candidates.entries()) {
+    try {
+      const report = await fetch(target)
+      if (
+        report.series.some((s) => s.points.some(([, v]) => Number.isFinite(v)))
+      )
+        return report
+      empty ??= report
+    } catch (e) {
+      failure = e
+    }
+    const next = candidates[index + 1]
+    if (next)
+      warnings.push(
+        target.endpoint +
+          ' returned no usable history. Trying ' +
+          providers[next.id][0] +
+          ' at ' +
+          next.endpoint +
+          '.',
+      )
+  }
+  if (empty) return empty
+  throw failure
 }
 async function range(a, target, query, warnings) {
   const { start, end } = a
@@ -533,7 +669,11 @@ async function traces(a, target, warnings) {
 
 async function alerts(a, target, warnings) {
   const get = async (kind) => {
-    const values = await read(a, target.path + am + '/' + kind)
+    const filter =
+      a.namespace && kind === 'alerts'
+        ? param({ filter: 'namespace=' + JSON.stringify(a.namespace) })
+        : ''
+    const values = await read(a, target.path + am + '/' + kind + filter)
     if (!Array.isArray(values))
       throw Error('Invalid Alertmanager ' + kind + ' response.')
     return values
@@ -667,6 +807,7 @@ function podSummary(pod, metric, add) {
   }
   return {
     name,
+    uid: pod.metadata.uid,
     restarts: states.length
       ? states.reduce((sum, c) => sum + c.restartCount, 0)
       : null,
@@ -787,89 +928,172 @@ async function configs(a, spec, add, warnings) {
   )
 }
 
-async function historical(a, catalog, names, add, warnings) {
+// Keep series separate until the identity and lifetime of *each* pod are
+// checked. A reused StatefulSet name can otherwise leak the previous pod's
+// counters into a new pod, even at timestamps after the replacement.
+const uidLabels = [
+  'uid',
+  'pod_uid',
+  'k8s_pod_uid',
+  'kubernetes_pod_uid',
+  'keel_cgroup_uid',
+]
+// Existing cAdvisor scrapes may expose a UID only in the raw cgroup path.
+// Extract it before summing containers without retaining unbounded id labels.
+const cgroup =
+  '.*[-/]pod([a-f0-9]{8})[-_]([a-f0-9]{4})[-_]([a-f0-9]{4})[-_]([a-f0-9]{4})[-_]([a-f0-9]{12})([./].*|$)'
+function podSamples(series, pods, namespace, window, warnings) {
+  const matching = new Map()
+  let skipped = false
+  for (const { labels, points } of series) {
+    const pod = pods.find((p) => p.metadata.name === labels?.pod)?.metadata
+    const uids = uidLabels.map((k) => labels?.[k]).filter(Boolean)
+    if (
+      !pod ||
+      (labels.namespace && labels.namespace !== namespace) ||
+      uids.some((uid) => uid !== pod.uid)
+    ) {
+      skipped = true
+      continue
+    }
+    const exact = uids.length > 0
+    const previous = matching.get(pod.name)
+    if (previous?.exact && !exact) continue
+    const created = Date.parse(pod.creationTimestamp)
+    if ((!Number.isFinite(created) || !labels.namespace) && !exact) {
+      skipped = true
+      continue
+    }
+    const values = previous?.exact === exact ? previous.values : new Map()
+    for (const [time, value] of points) {
+      if (time - window < created || !Number.isFinite(time)) {
+        skipped = true
+        continue
+      }
+      if (value != null) values.set(time, (values.get(time) || 0) + value)
+      else if (!values.has(time)) values.set(time, null)
+    }
+    matching.set(pod.name, { exact, values })
+  }
+  const warn =
+    'Excluded history outside retained pod identities or lifetimes. Rates require a complete five-minute window and memory a one-minute window.'
+  if (skipped && !warnings.includes(warn)) warnings.push(warn)
+  const fallback =
+    'Some series have no pod UID. Matched by namespace and pod name only within the current pod lifetime.'
   if (
-    !catalog?.targets.some((t) =>
-      ['victoriaMetrics', 'prometheus'].includes(t.id),
-    )
-  ) {
+    [...matching.values()].some((m) => !m.exact) &&
+    !warnings.includes(fallback)
+  )
+    warnings.push(fallback)
+  return matching
+}
+
+// CFS percentages are weighted by observed periods, pairing only the same
+// pods and timestamps in numerator and denominator.
+function totals(samples, periods) {
+  const sums = new Map()
+  for (const [name, { values, exact }] of samples || []) {
+    const other = periods?.get(name)
+    for (const [time, value] of values) {
+      const row = sums.get(time) || { total: null, count: 0 }
+      const n = other?.values.get(time)
+      if (value != null && (!periods || (n > 0 && exact === other.exact))) {
+        row.total = (row.total || 0) + value
+        if (periods) row.count += n
+      }
+      sums.set(time, row)
+    }
+  }
+  return [...sums]
+    .sort(([a], [b]) => a - b)
+    .map(([time, { total, count }]) => [
+      time,
+      periods && count ? (100 * total) / count : total,
+    ])
+}
+
+async function historical(a, catalog, pods, add, warnings) {
+  if (!catalog?.targets.some((t) => stores.includes(t.id))) {
     warnings.push(
       'No historical metrics Service available. CPU throttling history requires cAdvisor counters in Prometheus or VictoriaMetrics.',
     )
     return {}
   }
-  const target = metricTarget(catalog, a)
-  const pods = names.map((n) => n.replaceAll('.', '\\.')).join('|')
+  const names = pods
+    .map((p) => p.metadata.name.replaceAll('.', '\\.'))
+    .join('|')
   const selector =
     '{namespace="' +
     a.namespace +
     '",pod=~' +
-    JSON.stringify(pods) +
+    JSON.stringify(names) +
     ',container!="",container!="POD"}'
-  const rate = (metric) => 'sum(rate(' + metric + selector + '[5m]))'
+  const group = 'sum by (namespace,pod,' + uidLabels.join(',') + ')'
   const queries = [
-    ['CPU usage', 'cores', rate('container_cpu_usage_seconds_total')],
-    [
-      'Memory working set',
-      'bytes',
-      'sum(container_memory_working_set_bytes' + selector + ')',
-    ],
-    [
-      'CPU throttling',
-      '%',
-      '100 * ' +
-        rate('container_cpu_cfs_throttled_periods_total') +
-        ' / ' +
-        rate('container_cpu_cfs_periods_total'),
-    ],
+    ['CPU usage', 'container_cpu_usage_seconds_total'],
+    ['Memory working set', 'container_memory_working_set_bytes'],
+    ['Throttled periods', 'container_cpu_cfs_throttled_periods_total'],
+    ['CFS periods', 'container_cpu_cfs_periods_total'],
   ]
-  const series = await Promise.all(
-    queries.map(([name, unit, query]) =>
-      optional(warnings, target.endpoint + ' · ' + name, async () => {
-        const result = await range(a, target, query, warnings)
-        const points = result.series[0]?.points
-        if (!points?.some(([, v]) => v != null))
-          throw Error('No samples in this window.')
-        if (unit === '%') {
-          const peak = points.reduce(
-            (p, q) => (q[1] != null && (!p || q[1] > p[1]) ? q : p),
-            null,
+  const report = await withMetrics(a, catalog, async (target) => {
+    const [cpu, memory, throttled, periods] = await Promise.all(
+      queries.map(([name, metric], index) =>
+        optional(warnings, target.endpoint + ' · ' + name, async () => {
+          // Use an explicit gauge window too. Bare instant selectors may
+          // carry an old value forward for the backend's lookback period.
+          const gauge = index === 1
+          const measure = gauge
+            ? 'last_over_time(' + metric + selector + '[1m])'
+            : 'rate(' + metric + selector + '[5m])'
+          const query =
+            group +
+            '(label_replace(' +
+            measure +
+            ', "keel_cgroup_uid", "$1-$2-$3-$4-$5", "id", "' +
+            cgroup +
+            '"))'
+          const result = await range(a, target, query, warnings)
+          const samples = podSamples(
+            result.series,
+            pods,
+            a.namespace,
+            gauge ? 60000 : 300000,
+            warnings,
           )
-          if (peak[1] > 0)
-            add(
-              iso(peak[0]),
-              'throttle',
-              'Peak CPU throttling',
-              peak[1].toFixed(2) + '% of observed CFS periods over 5 minutes',
+          if (
+            ![...samples.values()].some(({ values }) =>
+              [...values.values()].some(Number.isFinite),
             )
-        }
-        return { name, unit, points }
-      }),
-    ),
+          )
+            throw Error('No matching pod samples.')
+          return samples
+        }),
+      ),
+    )
+    const series = [
+      { name: 'CPU usage', unit: 'cores', points: totals(cpu) },
+      { name: 'Memory working set', unit: 'bytes', points: totals(memory) },
+      {
+        name: 'CPU throttling',
+        unit: '%',
+        points: periods ? totals(throttled, periods) : [],
+      },
+    ].filter((s) => s.points.some(([, v]) => Number.isFinite(v)))
+    return { source: target.id, endpoint: target.endpoint, series }
+  })
+  const percent = report.series.find((s) => s.unit === '%')
+  const peak = percent?.points.reduce(
+    (p, q) => (q[1] != null && (!p || q[1] > p[1]) ? q : p),
+    null,
   )
-  if (
-    !series.some(Boolean) &&
-    !a.source &&
-    !a.endpoint &&
-    target.id === 'victoriaMetrics' &&
-    catalog.targets.some((t) => t.id === 'prometheus')
-  ) {
-    warnings.push(
-      'VictoriaMetrics returned no usable history. Trying Prometheus.',
+  if (peak?.[1] > 0)
+    add(
+      iso(peak[0]),
+      'throttle',
+      'Peak CPU throttling',
+      peak[1].toFixed(2) + '% of observed CFS periods over 5 minutes',
     )
-    return historical(
-      { ...a, source: 'prometheus' },
-      catalog,
-      names,
-      add,
-      warnings,
-    )
-  }
-  return {
-    source: target.id,
-    endpoint: target.endpoint,
-    series: series.filter(Boolean),
-  }
+  return report
 }
 
 async function workloadLogs(a, catalog, pods, add, warnings) {
@@ -903,16 +1127,23 @@ async function workloadLogs(a, catalog, pods, add, warnings) {
       for (const row of result.entries) {
         const name = podKeys.map((k) => row.fields[k]).find(Boolean)
         const pod = pods.find((p) => p.metadata.name === name)
-        const ns = nsKeys.map((k) => row.fields[k]).find(Boolean)
+        const namespaces = nsKeys.map((k) => row.fields[k]).filter(Boolean)
+        const uids = [
+          'k8s.pod.uid',
+          'kubernetes.pod_uid',
+          'kubernetes.pod_id',
+          'pod_uid',
+        ]
+          .map((k) => row.fields[k])
+          .filter(Boolean)
+        const created = Date.parse(pod?.metadata.creationTimestamp)
         if (
           !pod ||
-          (ns && ns !== a.namespace) ||
-          Date.parse(row.time) < Date.parse(pod.metadata.creationTimestamp)
-        )
-          continue
-        if (
-          row.fields['k8s.pod.uid'] &&
-          row.fields['k8s.pod.uid'] !== pod.metadata.uid
+          namespaces.some((n) => n !== a.namespace) ||
+          uids.some((uid) => uid !== pod.metadata.uid) ||
+          (!uids.length && (!namespaces.length || !Number.isFinite(created))) ||
+          !Number.isFinite(Date.parse(row.time)) ||
+          Date.parse(row.time) < created
         )
           continue
         add(row.time, 'log', 'VictoriaLogs', row.message, name)
@@ -924,6 +1155,7 @@ async function workloadLogs(a, catalog, pods, add, warnings) {
   const containers = pods.flatMap((p) =>
     (p.spec?.containers || []).map((c) => ({
       pod: p.metadata.name,
+      created: Date.parse(p.metadata.creationTimestamp),
       container: c.name,
       restarted: p.status?.containerStatuses?.some(
         (s) => s.name === c.name && s.restartCount > 0,
@@ -939,7 +1171,7 @@ async function workloadLogs(a, catalog, pods, add, warnings) {
     .slice(0, 4)
     .flatMap((c) => (c.restarted ? [c, { ...c, previous: true }] : [c]))
   await Promise.all(
-    streams.map(({ pod, container, previous = false }) =>
+    streams.map(({ pod, container, created, previous = false }) =>
       optional(warnings, 'Logs ' + pod, async () => {
         const path =
           core(a) +
@@ -957,7 +1189,7 @@ async function workloadLogs(a, catalog, pods, add, warnings) {
         const raw = await api(a, path, { text: true, signal: timeout() })
         for (const line of raw.trim().split('\n')) {
           const space = line.indexOf(' ')
-          if (space > 0)
+          if (space > 0 && Date.parse(line.slice(0, space)) >= created)
             add(
               line.slice(0, space),
               'log',
@@ -1021,18 +1253,32 @@ async function investigate(a) {
     object.spec?.template?.spec ||
     object.spec?.jobTemplate?.spec?.template?.spec ||
     (kind === 'pods' && object.spec)
-  const readList = (label, path) =>
-    optional(warnings, label, () => list(a, path), [])
+  const readList = (label, path, params) =>
+    optional(warnings, label, () => list(a, path, false, params), [])
   const nested =
     kind === 'deployments' ? 'replicasets' : kind === 'cronjobs' ? 'jobs' : null
-  const [children, allPods, events, usage, catalog] = await Promise.all([
-    nested ? readList(nested, path(nested)) : [],
-    kind === 'pods' ? [object] : readList('Pods', path('pods')),
-    readList('Events', core(a) + '/events'),
-    optional(warnings, 'Metrics Server', () => metrics(a)),
-    optional(warnings, 'Monitoring discovery', () => services(a)),
-    configs(a, spec, add, warnings),
-  ])
+  const [children, allPods, events, usage, catalog, logCatalog] =
+    await Promise.all([
+      nested ? readList(nested, path(nested)) : [],
+      kind === 'pods' ? [object] : readList('Pods', path('pods')),
+      readList(
+        'Events',
+        core(a) + '/events',
+        kind === 'pods'
+          ? { fieldSelector: 'involvedObject.uid=' + meta.uid }
+          : {},
+      ),
+      optional(warnings, 'Metrics Server', () =>
+        metrics(a, false, kind === 'pods' ? a.name : ''),
+      ),
+      optional(warnings, 'Monitoring discovery', () => services(a)),
+      a.endpoint
+        ? optional(warnings, 'Log discovery', () =>
+            services({ ...a, endpoint: '' }),
+          )
+        : null,
+      configs(a, spec, add, warnings),
+    ])
   const ids = new Set([meta.uid])
   const retained = children.filter((c) => c.metadata.uid && owns(ids, c))
   if (nested === 'replicasets') recordRevisions(retained, add)
@@ -1045,7 +1291,13 @@ async function investigate(a) {
     ids.add(p.metadata.uid)
     const metric = byName.get(p.metadata.name)
     const stale =
-      Date.parse(metric?.timestamp) < Date.parse(p.metadata.creationTimestamp)
+      (metric?.metadata.uid && metric.metadata.uid !== p.metadata.uid) ||
+      (metric?.metadata.namespace &&
+        metric.metadata.namespace !== a.namespace) ||
+      !(
+        Date.parse(metric?.timestamp) >=
+        Date.parse(p.metadata.creationTimestamp)
+      )
     return podSummary(p, stale ? null : metric, add)
   })
   if (usage && summaries.some((p) => p.cpu === null || p.memory === null))
@@ -1073,23 +1325,17 @@ async function investigate(a) {
       optional(
         warnings,
         'Metrics history',
-        () =>
-          historical(
-            a,
-            catalog,
-            selected.map((p) => p.metadata.name),
-            add,
-            warnings,
-          ),
+        () => historical(a, catalog, selected, add, warnings),
         {},
       ),
-      workloadLogs(a, catalog, selected, add, warnings),
+      workloadLogs(a, logCatalog || catalog, selected, add, warnings),
     ])
   } else
     warnings.push(
       'No retained pods identified. Pod metrics and logs are unavailable.',
     )
   if (catalog) warnings.push(...catalog.warnings)
+  if (logCatalog) warnings.push(...logCatalog.warnings)
   timeline.sort((x, y) => Date.parse(y.time) - Date.parse(x.time))
   if (timeline.length > 500)
     warnings.push('Showing the latest 500 timeline entries.')
@@ -1117,7 +1363,7 @@ export const fields = {
   endpoint: {
     ...text,
     description:
-      'Exact namespace/service:port key from discovery. Choose one before writing if multiple Services exist.',
+      'Exact Kubernetes namespace/service:port. For custom metrics Services include source. Alertmanager writes require discovered Services.',
   },
   query: {
     ...text,
@@ -1263,11 +1509,8 @@ export async function telemetry(input) {
       const { warnings } = catalog
       const target = (id) => choose(catalog, id, a.endpoint)
       if (a.op === 'telemetry.range')
-        return range(
-          a,
-          metricTarget(catalog, a),
-          required(a.query, 'PromQL'),
-          warnings,
+        return withMetrics(a, catalog, (target) =>
+          range(a, target, required(a.query, 'PromQL'), warnings),
         )
       if (a.op === 'telemetry.logs')
         return logs(

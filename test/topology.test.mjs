@@ -37,7 +37,7 @@ const snapshot = {
   spec: { source: { persistentVolumeClaimName: 'cache' } },
   status: { restoreSize: '1Gi', readyToUse: true },
 }
-const rows = [
+const fixtures = [
   ['', 'pods', 'Pod', [pod]],
   [
     '',
@@ -188,7 +188,7 @@ const rows = [
   [snap, 'volumesnapshotclasses', 'VolumeSnapshotClass', null, false],
 ]
 
-async function setup(t) {
+async function setup(t, rows = structuredClone(fixtures)) {
   const temp = await mkdtemp(join(tmpdir(), 'keel-path-'))
   const config = join(temp, 'cfg')
   const writes = []
@@ -235,6 +235,8 @@ async function setup(t) {
         (scoped ? '/namespaces/shop' : '') +
         '/' +
         kind
+      if (pathname === api.replace('/namespaces/shop', '') && scoped)
+        return items ? send({ items }) : send({ message: 'denied' }, 403)
       if (pathname === api)
         return items ? send({ items }) : send({ message: 'denied' }, 403)
       if (pathname === api + '/' + items?.[0]?.metadata.name)
@@ -299,6 +301,15 @@ test('Storage retains partial visibility and guards expansion, snapshot and rest
   const { call, writes } = await setup(t)
   const data = await call('storage')
   assert.equal(data.claims[0].pods[0].volume, 'store')
+  assert.equal(data.claims[0].objectVersion, '17')
+  await assert.rejects(
+    call('expand', { objectVersion: '16', capacity: '3Gi' }),
+    /changed/,
+  )
+  await assert.rejects(
+    call('snapshot', { objectVersion: '16', snapshotName: 'stale' }),
+    /changed/,
+  )
   assert.equal(data.claims[0].volume, data.volumes[0].name)
   assert.doesNotMatch(JSON.stringify(data), /redact/)
   assert.equal(data.classes[0].expansion, true)
@@ -339,4 +350,55 @@ test('Storage retains partial visibility and guards expansion, snapshot and rest
   )
   assert.equal(restore.body.metadata.name, 'copy')
   assert.equal(restore.body.spec.dataSource.name, 'safe')
+})
+
+test('all-namespace joins retain scope, owner UIDs and missing claims', async (t) => {
+  const rows = structuredClone(fixtures)
+  const items = (kind) => rows.find((r) => r[1] === kind)[3]
+  const privateMeta = (name) =>
+    metadata(name, { namespace: 'private', uid: 'other-' + name })
+  items('services').push({
+    metadata: privateMeta('api'),
+    spec: { selector: { app: 'api' } },
+  })
+  items('pods').push({
+    metadata: { ...privateMeta('api-1'), labels: { app: 'api' } },
+    spec: pod.spec,
+  })
+  items('endpointslices')[0].endpoints.push({
+    targetRef: { kind: 'Pod', name: 'api-1', namespace: 'private' },
+  })
+  items('endpointslices').push({
+    metadata: metadata('api-b', {
+      labels: { 'kubernetes.io/service-name': 'api' },
+      ownerReferences: [{ kind: 'Service', name: 'api', uid: 'old' }],
+    }),
+  })
+  items('pods')[0].spec.volumes.push({
+    name: 'scratch',
+    ephemeral: { volumeClaimTemplate: {} },
+  })
+  items('persistentvolumeclaims').push({
+    metadata: metadata('api-1-scratch', {
+      ownerReferences: [{ kind: 'Pod', controller: true, uid: 'old' }],
+    }),
+  })
+  const { call } = await setup(t, rows)
+  const network = await call('network', { namespace: '' })
+  assert.equal(network.unresolved.length, 0)
+  assert.equal(network.services[0].slices.length, 1)
+  assert.equal(network.services[0].slices[0].endpoints.at(-1).pod, null)
+  assert.equal(network.services[1].paths[0].weight, 20)
+  assert.equal(network.services[1].policies.length, 0)
+  assert.match(network.warnings[0], /Service owner/)
+  const storage = await call('storage', { namespace: '' })
+  assert.equal(storage.claims[0].pods.length, 1)
+  assert.equal(storage.claims[1].pods.length, 0)
+  assert.deepEqual(
+    storage.missing.map((p) => [p.namespace, p.claim, p.reason]),
+    [
+      ['shop', 'api-1-scratch', 'Different owner'],
+      ['private', 'cache', 'Missing or unreadable'],
+    ],
+  )
 })

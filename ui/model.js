@@ -109,26 +109,41 @@ export async function related(obj, call) {
   const selector = selectorFor(obj)
   if (!selector && !['Pod', 'Node'].includes(obj.kind))
     return { pods: [], services: [] }
-  const [pods, services] = await Promise.all([
-    obj.kind === 'Pod' ? [obj] : call({ op: 'list', kind: 'pods', selector }),
+  const args = {
+    kind: 'pods',
+    selector,
+    fieldSelector:
+      obj.kind === 'Node' ? 'spec.nodeName=' + obj.metadata.name : undefined,
+  }
+  const [snapshot, candidates] = await Promise.all([
+    obj.kind === 'Pod'
+      ? [obj]
+      : call({ op: 'list', ...args, withVersion: true }),
     ['Node', 'Service'].includes(obj.kind)
       ? []
       : call({ op: 'list', kind: 'services' }).catch(() => []),
   ])
-  if (obj.kind === 'Node')
-    return {
-      pods: pods.filter((p) => p.spec.nodeName === obj.metadata.name),
-      services: [],
-    }
+  const all = Array.isArray(snapshot) ? snapshot : snapshot.items
+  const pods =
+    obj.kind === 'Node'
+      ? all.filter((p) => p.spec.nodeName === obj.metadata.name)
+      : all
   return {
     pods,
-    services: services.filter((s) =>
-      pods.some((p) => matches(p.metadata.labels, s.spec.selector)),
-    ),
+    candidates,
+    services: servicesFor(pods, candidates),
+    feed: snapshot.resourceVersion
+      ? { rv: snapshot.resourceVersion, args }
+      : null,
   }
 }
+export function servicesFor(pods, candidates) {
+  return candidates.filter((s) =>
+    pods.some((p) => matches(p.metadata.labels, s.spec?.selector)),
+  )
+}
 
-export function handoff(obj, scope, evidence, question) {
+export function handoff(obj, scope, evidence, question, focus) {
   const { context, namespace, name, config, kind } = scope
   const lines = [
     question,
@@ -140,6 +155,7 @@ export function handoff(obj, scope, evidence, question) {
         resource: kind,
         name,
         uid: obj.metadata.uid,
+        focus,
         status: health(obj)[1] || undefined,
         revision:
           obj.metadata.annotations?.['deployment.kubernetes.io/revision'],

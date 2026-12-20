@@ -24,6 +24,7 @@ import {
   TerminalSquare,
   X,
 } from 'lucide-react'
+import Wave from './Wave.jsx'
 import './Overview.css'
 
 const keyOf = (o) => o?.metadata?.uid || o?.metadata?.name
@@ -171,7 +172,7 @@ function useSamples(call, pod, interval, op) {
         namespace = p.metadata.namespace
       try {
         if (op === 'metrics') {
-          const result = await request.current({ op, namespace })
+          const result = await request.current({ op, namespace, podName: name })
           if (cancelled) return
           const data = result.find(
             (item) =>
@@ -322,7 +323,7 @@ function Spark({ series, field, color, readAt }) {
   )
 }
 
-function Metrics({ pod, call, notify }) {
+function Metrics({ pod, call, notify, publish }) {
   const { series: history = [], error } = useSamples(
     call,
     pod,
@@ -330,6 +331,17 @@ function Metrics({ pod, call, notify }) {
     'metrics',
   )
   const [minutes, range] = useState(15)
+  useEffect(() => {
+    publish?.({
+      tab: 'Overview',
+      namespace: pod.metadata.namespace,
+      pod: podName(pod),
+      podUid: pod.metadata.uid,
+      container: pod.spec?.containers?.[0]?.name,
+      minutes,
+    })
+    return () => publish?.(undefined)
+  }, [pod, minutes, publish])
   const series = history.filter(
     (point) => history.at(-1).t - point.t <= minutes * 60000,
   )
@@ -760,7 +772,7 @@ function ServiceDialog({ service, call, close, openResource, current }) {
             {error ? (
               <p className="red">{error}</p>
             ) : !endpoints ? (
-              <p>Reading EndpointSlices…</p>
+              <Wave compact label="Reading EndpointSlices" />
             ) : !endpoints.length ? (
               <p>No endpoints published</p>
             ) : (
@@ -832,6 +844,7 @@ export default function Overview({
   go,
   openResource,
   ask,
+  publish,
   podView,
   onPodView,
 }) {
@@ -1055,7 +1068,13 @@ export default function Overview({
           </button>
         </div>
       </section>
-      <Metrics key={keyOf(active)} pod={active} call={call} notify={notify} />
+      <Metrics
+        publish={publish}
+        key={keyOf(active)}
+        pod={active}
+        call={call}
+        notify={notify}
+      />
       <RecentLogs
         pod={active}
         call={call}

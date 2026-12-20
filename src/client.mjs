@@ -1,3 +1,5 @@
+import { AsyncLocalStorage } from 'node:async_hooks'
+import { createHash } from 'node:crypto'
 import { KubeConfig } from '@kubernetes/client-node/dist/config.js'
 import { readFile, stat } from 'node:fs/promises'
 import { request as http } from 'node:http'
@@ -10,7 +12,7 @@ const clients = new Map()
 const pendingAuth = new WeakMap()
 const discoveries = new WeakMap()
 
-function paths(config) {
+export function paths(config) {
   const raw =
     config || process.env.KUBECONFIG || join(homedir(), '.kube', 'config')
   if (typeof raw !== 'string' || raw.includes('\0'))
@@ -129,23 +131,43 @@ async function loadData(record, field) {
   delete record[field + 'File']
 }
 
+const binding = new AsyncLocalStorage()
+export async function configStamp(config) {
+  const files = paths(config)
+  const stats = await Promise.all(
+    files.map(async (file) => {
+      const { dev, ino, mtimeMs, ctimeMs, size } = await stat(file)
+      return [file, dev, ino, mtimeMs, ctimeMs, size]
+    }),
+  )
+  return createHash('sha256').update(JSON.stringify(stats)).digest('hex')
+}
+export function withBinding(stamp, action) {
+  return binding.run(stamp, action)
+}
+export async function verifyBinding(config) {
+  const signature = await configStamp(config)
+  const expected = binding.getStore()
+  if (expected && expected !== signature)
+    throw Error(
+      'Kubeconfig changed. Refresh Keel and read keel_selection again.',
+    )
+  return signature
+}
+
 export async function kube(a) {
   const files = paths(a.config)
   const key = JSON.stringify([files, a.context || ''])
-  const signature = (
-    await Promise.all(
-      files.map(async (file) => {
-        const info = await stat(file)
-        return [info.ino, info.mtimeMs, info.size].join(':')
-      }),
-    )
-  ).join('|')
+  const signature = await verifyBinding(a.config)
   const existing = clients.get(key)
   if (existing?.signature === signature && existing.expires > Date.now())
     return existing.promise
   // Each cached SDK instance is bound to exactly one context. This shares
   // exec credentials during refreshes without changing another request's target.
-  const promise = selected(files, a.context)
+  const promise = selected(files, a.context).then(async (kc) => {
+    if (binding.getStore()) await verifyBinding(a.config)
+    return kc
+  })
   clients.set(key, { signature, promise, expires: Date.now() + 60000 })
   if (clients.size > 24) clients.delete(clients.keys().next().value)
   try {
@@ -190,6 +212,7 @@ async function request(
     throw Error('Expected an absolute Kubernetes API path.')
   const url = new URL(kc.getCurrentCluster().server + path)
   const options = await authenticate(kc)
+  signal?.throwIfAborted()
   const payload =
     body == null
       ? undefined
@@ -421,4 +444,8 @@ export async function resource(a) {
   if (!result)
     throw Error('Resource type ' + a.kind + ' is unavailable in this cluster.')
   return result
+}
+
+export async function checkBinding(config) {
+  if (binding.getStore()) await verifyBinding(config)
 }
