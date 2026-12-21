@@ -10,8 +10,108 @@
         "url": "https://github.com/eldridgeh/keel.git",
         "ref": "main"
       },
-      "description": "Trace Kubernetes incidents across workloads, metrics, logs and events. Manage nodes, storage and Helm alongside your Orca agents.",
+      "description": "Investigate Kubernetes workloads, metrics and logs with optional agent tools. Orca shows “Full access” because Keel runs as your OS user to read kubeconfig, connect to clusters and run Helm.",
       "releases": [
+        {
+          "version": "1.3.6",
+          "commit": "92e7e165a06e4d5bc75b7b93c127dbc0c4e664b1",
+          "contentHash": "02b5c937ad6057912f969dbab36feaa191c38222fc00c24a8fd05904f7b65c64",
+          "execution": "trusted-worker",
+          "minimumOrca": "1.4.315",
+          "name": "Keel for Kubernetes",
+          "contributes": [
+            {
+              "kind": "panels",
+              "name": "Keel"
+            },
+            {
+              "kind": "customEditors",
+              "name": "Keel",
+              "detail": ".keelview"
+            },
+            {
+              "kind": "statusBarItems",
+              "name": "Keel"
+            },
+            {
+              "kind": "mcpServers",
+              "name": "keel-kubernetes",
+              "detail": "sh -c { IFS= read -r node && IFS= read -r entry; } < \"$HOME/.config/keel/runtime\" || exit 1; ELECTRON_RUN_AS_NODE=1 exec \"$node\" \"$entry\""
+            }
+          ],
+          "capabilities": [
+            "storage:own",
+            "workspace:read",
+            "agent:launch",
+            "workspace:write"
+          ],
+          "fileTypes": [
+            "keelview"
+          ],
+          "editorFileTypes": [
+            "keelview"
+          ],
+          "images": {
+            "icon": {
+              "path": "assets/icon.webp",
+              "alt": "Keel for Kubernetes",
+              "sha256": "8a26205a3f59c1c29bf24241c0a29211c84a18182721e1983ca6510ca2aec092",
+              "width": 256,
+              "height": 256
+            },
+            "cover": {
+              "path": "assets/cover.webp",
+              "alt": "Keel links a Service to a Deployment with an out-of-memory pod, its sampled metrics and recent logs.",
+              "sha256": "12a29f64f165577ef60d141a39944130d7db257be492597c68eedda6d30d90e3",
+              "width": 1600,
+              "height": 1000
+            },
+            "screenshots": [
+              {
+                "path": "assets/timeline.webp",
+                "alt": "Workload CPU, memory, throttling and the events around a restart.",
+                "sha256": "7d534a070b34937d30f0080865d57fab26c912baf1c0d880800a2a708a5675f4",
+                "width": 1480,
+                "height": 940
+              },
+              {
+                "path": "assets/service.webp",
+                "alt": "Service ports and the readiness of individual endpoints in a dialog.",
+                "sha256": "79bddbf3f2394e42b53c1960e85a7c97ecec380149a8e3d12af5e48f0066be34",
+                "width": 1600,
+                "height": 1000
+              },
+              {
+                "path": "assets/monitoring.webp",
+                "alt": "Monitoring setup showing detected services and missing components.",
+                "sha256": "97943a30eb5c4e50aa70447912c26774c8a844a94ff1328b3b0c11460f355052",
+                "width": 1480,
+                "height": 940
+              },
+              {
+                "path": "assets/logs.webp",
+                "alt": "Combined container logs with timestamps, severity and pod names.",
+                "sha256": "6e436ff8d06cba6479b8ae751c588c1dbb45a2d23704adeed9d29aa6853cadbd",
+                "width": 1600,
+                "height": 1000
+              },
+              {
+                "path": "assets/revisions.webp",
+                "alt": "Two Deployment revisions differ in their memory limit.",
+                "sha256": "7df174ff86039394803352d4196e1dea1424c562ec51ba3e2f1f28c4ad456006",
+                "width": 1600,
+                "height": 1000
+              },
+              {
+                "path": "assets/handoff.webp",
+                "alt": "An editable question with events, logs and a revision diff selected for an Orca bot.",
+                "sha256": "a55445114fc10589e78f75e3a8aa438bc43e7b3ffa8c2135bde92cb65bba51b5",
+                "width": 1600,
+                "height": 1000
+              }
+            ]
+          }
+        },
         {
           "version": "1.3.5",
           "commit": "54f2d729d1a1b1686032ebc4192c6ce025bbe6b2",
