@@ -14,7 +14,7 @@ import { selection, publicSelection } from './src/selection.mjs'
 import { withBinding, verifyBinding } from './src/client.mjs'
 
 const server = new Server(
-  { name: 'keel-kubernetes', version: '1.3.5' },
+  { name: 'keel-kubernetes', version: '1.3.6' },
   { capabilities: { tools: {} } },
 )
 const string = { type: 'string' }
