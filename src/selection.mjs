@@ -80,6 +80,8 @@ export function coordinates(value) {
     ),
   )
 }
+// Distinguish A → B → A even when the agent made no calls during B.
+let previousTarget, revision
 export async function remember(a) {
   const {
     context = '',
@@ -102,7 +104,11 @@ export async function remember(a) {
       )
     await withBinding(stamp, () => verifyBinding(config))
   }
+  const target = JSON.stringify([profile(), config, stamp, context, !!a.stale])
+  if (previousTarget !== target) revision = randomUUID()
+  previousTarget = target
   const state = {
+    revision,
     config,
     stamp,
     profile: profile(),

@@ -17,7 +17,7 @@ The root is the installable plugin. The panel runs in an isolated frame. Route o
 
 The agent message is a reviewable snapshot. Keep kubeconfig contents and Secret payloads out of it. Do not send on preview. Keep test data in `test/`.
 
-Change sources, run `npm run build` and commit updated `panel.html`, `workspace.html` and `runtime/` together. Use the focused checks in the README. Keep credentials, node_modules, browser binaries and build archives outside the release tree.
+Change sources, run `npm run build` and commit updated `panel.html`, `workspace.html` and `runtime/` together. Use the focused checks in [Development](https://github.com/eldridgeh/keel/wiki/Development). Keep credentials, node_modules, browser binaries and build archives outside the release tree.
 
 ## Releases
 

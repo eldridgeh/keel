@@ -14,9 +14,11 @@ Keel brings your Kubernetes workloads into Orca. Follow traffic from a Service t
 
 Compare the memory limit across revisions, check the previous container’s logs and line up restarts with the timeline. Pick the evidence you want to share, review the message and send it to an Orca agent. This workflow works without MCP.
 
-For direct tool access, [set up MCP](https://github.com/eldridgeh/keel/wiki/Agents-and-MCP) with a dedicated, least-privilege kubeconfig. **An agent can use any context in the loaded files**, even when the panel has a read-only context selected.
+For direct tool access, [set up MCP](https://github.com/eldridgeh/keel/wiki/Agents-and-MCP) with a dedicated, least-privilege kubeconfig. Keel MCP follows the context selected in the panel. After switching contexts, read `keel_selection` again before acting. **On v1.3.3 and earlier**, agents can use any context in the loaded files.
 
 [Access and permissions](https://github.com/eldridgeh/keel/wiki/Access-and-Permissions) · [Monitoring](https://github.com/eldridgeh/keel/wiki/Monitoring) · [Development and checks](https://github.com/eldridgeh/keel/wiki/Development) · [Apache 2.0](LICENSE) · [Third-party notices](THIRD_PARTY.md)
+
+[Contribute](CONTRIBUTING.md) · [Report a security concern](SECURITY.md)
 
 ## Made by BARK & AMANDA
 

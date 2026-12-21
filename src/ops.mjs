@@ -64,6 +64,13 @@ function stop(key) {
   session.finish('Disconnected')
   session.ws?.terminate()
 }
+// MCP streams can outlive the call that opened them. Only watch live streams.
+function monitorSelection(a, close) {
+  if (!a.checkSelection) return
+  const timer = setInterval(() => a.checkSelection().catch(close), 1000)
+  timer.unref()
+  return timer
+}
 function lease(session) {
   clearTimeout(session.timer)
   session.timer = setTimeout(() => stop(session.key), 60000)
@@ -115,6 +122,10 @@ async function execute(a) {
     complete()
   }
   sessions.set(session.key, session)
+  const monitor = monitorSelection(a, () => {
+    session.finish('Keel selection changed.')
+    stop(session.key)
+  })
   try {
     const client = new Exec(kc, handler(kc))
     const ws = await client.exec(
@@ -162,6 +173,7 @@ async function execute(a) {
     stop(session.key)
     throw e
   } finally {
+    clearInterval(monitor)
     if (!tty) stop(session.key)
   }
 }
@@ -276,7 +288,7 @@ async function startForward(a) {
   }
   const clients = new Set()
   const sdk = new PortForward(kc, true, handler(kc))
-  const server = createServer((socket) => {
+  const server = createServer(async (socket) => {
     clients.add(socket)
     let ws
     socket.on('error', () => socket.destroy())
@@ -294,6 +306,15 @@ async function startForward(a) {
         done()
       },
     })
+    if (a.checkSelection) {
+      try {
+        await a.checkSelection()
+      } catch {
+        close()
+        return
+      }
+      if (socket.destroyed) return
+    }
     sdk
       .portForward(a.namespace, pod, [port], socket, errors, socket)
       .then((connection) => {
@@ -306,7 +327,9 @@ async function startForward(a) {
       })
       .catch(fail)
   })
+  let monitor
   const close = () => {
+    clearInterval(monitor)
     forwards.delete(key)
     server.close()
     for (const client of clients) client.destroy()
@@ -324,6 +347,7 @@ async function startForward(a) {
     throw Error('Keel stopped.')
   }
   entry.local = server.address().port
+  monitor = monitorSelection(a, close)
   forwards.set(key, { entry, close })
   return entry.local
 }
