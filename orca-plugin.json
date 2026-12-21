@@ -69,39 +69,39 @@
       "kind": "workspace:write"
     }
   ],
-  "icon": "assets/icon.png",
+  "icon": "assets/icon.webp",
   "cover": {
-    "path": "assets/cover.png",
+    "path": "assets/cover.webp",
     "alt": "Keel links a Service to a Deployment with an out-of-memory pod, its sampled metrics and recent logs."
   },
   "screenshots": [
     {
-      "path": "assets/timeline.png",
+      "path": "assets/timeline.webp",
       "alt": "Workload CPU, memory, throttling and the events around a restart.",
       "caption": "Correlate a rollout with resource pressure and logs."
     },
     {
-      "path": "assets/service.png",
+      "path": "assets/service.webp",
       "alt": "Service ports and the readiness of individual endpoints in a dialog.",
       "caption": "Follow traffic to the pod that is serving it."
     },
     {
-      "path": "assets/monitoring.png",
+      "path": "assets/monitoring.webp",
       "alt": "Monitoring setup showing detected services and missing components.",
       "caption": "Review existing monitoring and add only what you need."
     },
     {
-      "path": "assets/logs.png",
+      "path": "assets/logs.webp",
       "alt": "Combined container logs with timestamps, severity and pod names.",
       "caption": "Search the log stream and open a structured entry."
     },
     {
-      "path": "assets/revisions.png",
+      "path": "assets/revisions.webp",
       "alt": "Two Deployment revisions differ in their memory limit.",
       "caption": "Compare the actual pod templates before rolling back."
     },
     {
-      "path": "assets/handoff.png",
+      "path": "assets/handoff.webp",
       "alt": "An editable question with events, logs and a revision diff selected for an Orca bot.",
       "caption": "Choose the evidence and review the message before sending."
     }

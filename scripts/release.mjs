@@ -2,6 +2,7 @@
 import { execFileSync } from 'node:child_process'
 import { readFileSync, writeFileSync } from 'node:fs'
 import assert from 'node:assert/strict'
+import { packageRelease } from './package.mjs'
 
 const run = (cmd, ...args) => execFileSync(cmd, args, { stdio: 'inherit' })
 const output = (cmd, ...args) => execFileSync(cmd, args, { encoding: 'utf8' }).trim()
@@ -23,7 +24,12 @@ assert.equal(plugin.id, 'eldridgeh.' + manifest.id)
 assert.equal(git('status', '--porcelain'), '')
 const previous = parts(last.version)
 assert.match(last.commit, /^[a-f0-9]{40}$/)
-git('merge-base', '--is-ancestor', last.commit, 'HEAD')
+// Older tags include the source. Compact tags are children of the build
+// commit, so compare against that parent to avoid releasing on every push.
+const baseline = git('ls-tree', '--name-only', last.commit, 'build.mjs')
+  ? last.commit
+  : git('rev-parse', last.commit + '^')
+git('merge-base', '--is-ancestor', baseline, 'HEAD')
 assert.equal(JSON.parse(git('show', last.commit + ':orca-plugin.json')).version, last.version)
 run(cli, 'plugin', 'validate', file)
 const tags = []
@@ -37,7 +43,7 @@ if (git('tag', '--list', previousTag)) {
 
 const inputs = ['orca-plugin.json', 'package.json', 'package-lock.json', '*.mjs',
   'ui', 'src', 'runtime', 'panel.html', 'workspace.html', 'assets', ':(exclude)test', ':(exclude)scripts']
-if (git('diff', '--name-only', last.commit, 'HEAD', '--', ...inputs)) {
+if (git('diff', '--name-only', baseline, 'HEAD', '--', ...inputs)) {
   const current = parts(manifest.version)
   const differing = current.findIndex((n, i) => n !== previous[i])
   if (differing === -1) {
@@ -64,9 +70,8 @@ if (git('diff', '--name-only', last.commit, 'HEAD', '--', ...inputs)) {
   git('add', '--', 'orca-plugin.json', 'package.json', 'package-lock.json', 'mcp.mjs', 'runtime', 'panel.html', 'workspace.html')
   if (git('diff', '--cached', '--name-only')) git('commit', '-m', 'Build Keel v' + version)
   assert.equal(git('status', '--porcelain'), '')
-  const release = JSON.parse(output(cli, 'plugin', 'release-entry', '.', '--json')).result.entry
+  const release = packageRelease(cli)
   assert.equal(release.version, version)
-  assert.equal(release.commit, git('rev-parse', 'HEAD'))
   plugin.description = manifest.description
   plugin.releases = [release, ...plugin.releases.slice(0, 31)]
   write(file, catalog)
