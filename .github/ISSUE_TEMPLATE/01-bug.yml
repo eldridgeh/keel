@@ -1,0 +1,54 @@
+name: Bug report
+description: Help us reproduce a problem in Keel.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        For a suspected security issue, [report it privately](https://github.com/eldridgeh/keel/blob/main/SECURITY.md).
+        Check [existing issues](https://github.com/eldridgeh/keel/issues) first. Use made-up names and remove credentials, kubeconfigs, internal addresses and personal data.
+  - type: dropdown
+    id: area
+    attributes:
+      label: Where did this happen?
+      options:
+        - Installation or updates
+        - Sidebar or workspace
+        - Resources, logs or events
+        - Monitoring or incident history
+        - Agent handoff or MCP
+        - Helm, terminal or port forwarding
+        - Other
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Keel, Orca and operating system versions
+      description: Include the installation method and Kubernetes version if relevant.
+      placeholder: Keel 1.3.4 via catalog, Orca 1.4.316, macOS 15
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Start with the view you opened. For layout issues, include the approximate panel width.
+      placeholder: |
+        1. Open a StatefulSet in the sidebar.
+        2. Select a Pod on the workload map.
+        3. Switch to Logs.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: What happened instead?
+      description: Include how often this happens and any workaround. Share only redacted excerpts or synthetic screenshots.
+    validations:
+      required: true
