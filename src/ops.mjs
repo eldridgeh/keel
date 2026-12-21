@@ -2,15 +2,10 @@ import { randomUUID } from 'node:crypto'
 import { createServer } from 'node:net'
 import { PassThrough, Writable } from 'node:stream'
 import { StringDecoder } from 'node:string_decoder'
-import {
-  AppsV1Api,
-  CoreV1Api,
-  Exec,
-  PortForward,
-} from '@kubernetes/client-node'
+import { Exec } from '@kubernetes/client-node/dist/exec.js'
 import { WebSocketHandler } from '@kubernetes/client-node/dist/web-socket-handler.js'
 import WebSocket from 'ws'
-import { kube } from './client.mjs'
+import { api, kube, pathFor } from './client.mjs'
 import { helm } from './helm.mjs'
 
 // A forward survives closing the dialog. Interactive streams are leased by
@@ -219,13 +214,17 @@ function selector({ matchLabels = {}, matchExpressions = [] }) {
 
 // Service ports may be translated twice, from the service to a named
 // targetPort, then from that name to the selected pod's TCP containerPort.
-async function destination(kc, { namespace, name }, type, remote) {
+async function destination(a, type, remote) {
+  const { namespace, name } = a
   if (type === 'pod') return { pod: name, port: remote }
-  const core = kc.makeApiClient(CoreV1Api)
+  // Use the same authenticated transport as resource browsing. Importing the
+  // generated API classes here also bundles every unrelated Kubernetes verb.
+  const path = (apiVersion, resource, target) =>
+    pathFor({ apiVersion, resource, namespaced: true }, namespace, target)
   let labelSelector,
     port = remote
   if (type === 'service') {
-    const service = await core.readNamespacedService({ namespace, name })
+    const service = await api(a, path('v1', 'services', name))
     const binding = service.spec?.ports?.find(
       (p) => p.port === remote && (!p.protocol || p.protocol === 'TCP'),
     )
@@ -234,20 +233,21 @@ async function destination(kc, { namespace, name }, type, remote) {
     port = binding.targetPort || binding.port
     labelSelector = selector({ matchLabels: service.spec.selector })
   } else {
-    const method = {
-      deployment: 'readNamespacedDeployment',
-      replicaset: 'readNamespacedReplicaSet',
-      daemonset: 'readNamespacedDaemonSet',
-      statefulset: 'readNamespacedStatefulSet',
+    const resource = {
+      deployment: 'deployments',
+      replicaset: 'replicasets',
+      daemonset: 'daemonsets',
+      statefulset: 'statefulsets',
     }[type]
-    if (typeof method !== 'string')
+    if (typeof resource !== 'string')
       throw Error('Select a pod, service or workload to forward.')
-    const workload = await kc
-      .makeApiClient(AppsV1Api)
-      [method]({ namespace, name })
+    const workload = await api(a, path('apps/v1', resource, name))
     labelSelector = selector(workload.spec.selector)
   }
-  const { items } = await core.listNamespacedPod({ namespace, labelSelector })
+  const { items } = await api(
+    a,
+    path('v1', 'pods') + '?' + new URLSearchParams({ labelSelector }),
+  )
   const ready = items.find(
     (p) =>
       !p.metadata.deletionTimestamp &&
@@ -274,7 +274,7 @@ async function startForward(a) {
   const local = a.local ? number(a.local) : 0
   const started = generation
   const kc = await kube(a)
-  const { pod, port } = await destination(kc, a, type, remote)
+  const { pod, port } = await destination(a, type, remote)
   if (started !== generation) throw Error('Keel stopped.')
   const key = randomUUID()
   const entry = {
@@ -287,7 +287,14 @@ async function startForward(a) {
     error: '',
   }
   const clients = new Set()
-  const sdk = new PortForward(kc, true, handler(kc))
+  const sdk = handler(kc)
+  const path =
+    '/api/v1/namespaces/' +
+    a.namespace +
+    '/pods/' +
+    pod +
+    '/portforward?ports=' +
+    port
   const server = createServer(async (socket) => {
     clients.add(socket)
     let ws
@@ -300,12 +307,6 @@ async function startForward(a) {
       entry.error = String(error.message || error).slice(0, 500)
       socket.destroy()
     }
-    const errors = new Writable({
-      write(chunk, encoding, done) {
-        if (chunk.length) fail(chunk.toString())
-        done()
-      },
-    })
     if (a.checkSelection) {
       try {
         await a.checkSelection()
@@ -315,17 +316,34 @@ async function startForward(a) {
       }
       if (socket.destroyed) return
     }
-    sdk
-      .portForward(a.namespace, pod, [port], socket, errors, socket)
-      .then((connection) => {
-        ws = connection
-        ws.on('error', fail)
-        ws.once('close', () => socket.end())
-        if (socket.destroyed) ws.terminate()
-        else if (ws.readyState === WebSocket.CLOSED) socket.end()
-        else entry.error = ''
+    // Keel forwards one TCP port per socket. Kubernetes prefixes the data
+    // and error channels independently with the two-byte port number.
+    const prefix = [2, 2]
+    try {
+      ws = await sdk.connect(path, null, (channel, data) => {
+        if (channel !== 0 && channel !== 1) return false
+        const skip = Math.min(prefix[channel], data.length)
+        prefix[channel] -= skip
+        if (data.length > skip) {
+          if (channel === 1) {
+            fail(data.subarray(skip).toString())
+            return false
+          }
+          socket.write(data.subarray(skip))
+        }
+        return true
       })
-      .catch(fail)
+      ws.on('error', fail)
+      ws.once('close', () => socket.end())
+      if (socket.destroyed) ws.terminate()
+      else if (ws.readyState !== WebSocket.OPEN) socket.end()
+      else {
+        entry.error = ''
+        WebSocketHandler.handleStandardInput(ws, socket, 0)
+      }
+    } catch (error) {
+      fail(error)
+    }
   })
   let monitor
   const close = () => {

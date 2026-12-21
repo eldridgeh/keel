@@ -18,7 +18,20 @@ async function fake(t) {
     const url = new URL(req.url, 'http://localhost')
     requests.push(url)
     res.setHeader('content-type', 'application/json')
-    if (url.pathname.endsWith('/services/web')) {
+    if (url.pathname.startsWith('/apis/apps/v1/namespaces/shop/')) {
+      res.end(
+        JSON.stringify({
+          spec: {
+            selector: {
+              matchLabels: { app: 'web' },
+              matchExpressions: [
+                { key: 'tier', operator: 'In', values: ['api', 'cache'] },
+              ],
+            },
+          },
+        }),
+      )
+    } else if (url.pathname.endsWith('/services/web')) {
       res.end(
         JSON.stringify({
           spec: {
@@ -206,5 +219,57 @@ test(
     )
     cleanup()
     assert.deepEqual(await call('forwards'), [])
+  },
+)
+
+test(
+  'workload forwards resolve selectors through apps/v1 and skip unready pods',
+  { timeout: 6000 },
+  async (t) => {
+    const { call, requests } = await fake(t)
+    for (const kind of [
+      'Deployment',
+      'ReplicaSet',
+      'DaemonSet',
+      'StatefulSet',
+    ]) {
+      await call('forward', { name: 'web', kind, remote: 8080 })
+      const [workload, pods] = requests.splice(0)
+      assert.equal(
+        workload.pathname,
+        '/apis/apps/v1/namespaces/shop/' + kind.toLowerCase() + 's/web',
+      )
+      assert.equal(pods.pathname, '/api/v1/namespaces/shop/pods')
+      assert.equal(
+        pods.searchParams.get('labelSelector'),
+        'app=web,tier in (api,cache)',
+      )
+    }
+  },
+)
+
+test(
+  'forward strips each channel header once and reports remote errors',
+  { timeout: 6000 },
+  async (t) => {
+    const { ws, call } = await fake(t)
+    ws.on('connection', (socket) => {
+      socket.send(frame(0, [0x90, 0x1f, 65]))
+      socket.send(frame(0, 'BC'))
+      socket.on('message', () =>
+        socket.send(frame(1, [0x90, 0x1f, ...Buffer.from('port closed')])),
+      )
+    })
+    const port = await call('forward', { remote: 8080 })
+    const socket = connect(port, '127.0.0.1')
+    t.after(() => socket.destroy())
+    let data = ''
+    socket.on('data', (chunk) => {
+      data += chunk
+      if (data === 'ABC') socket.write('next')
+    })
+    await once(socket, 'close')
+    assert.equal(data, 'ABC')
+    assert.equal((await call('forwards'))[0].error, 'port closed')
   },
 )
