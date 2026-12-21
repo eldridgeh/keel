@@ -3,7 +3,7 @@
   "execution": "trusted-worker",
   "id": "keel",
   "name": "Keel for Kubernetes",
-  "version": "1.3.4",
+  "version": "1.3.5",
   "author": {
     "name": "eldridgeh",
     "url": "https://github.com/eldridgeh"
