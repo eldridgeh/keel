@@ -4,6 +4,8 @@ Keel brings your Kubernetes workloads into Orca. Follow traffic from a Service t
 
 **[Get started](https://github.com/eldridgeh/keel/wiki/Getting-Started)** · [Screenshot gallery](https://github.com/eldridgeh/keel/wiki/Gallery) · [All guides](https://github.com/eldridgeh/keel/wiki)
 
+**[Why Orca shows “Full access”](https://github.com/eldridgeh/keel/wiki/Access-and-Permissions)** — Keel runs as your OS user to read your kubeconfig, connect to Kubernetes and run Helm. Start with read-only cluster credentials. Agent tools are optional.
+
 [![Keel shows a failing checkout Pod alongside its workload map, resource usage and logs.](docs/checkout.png)](https://github.com/eldridgeh/keel/wiki/Gallery)
 
 *The checkout incident uses synthetic data. Open Keel in the sidebar for a quick check or in a workspace tab for a wider view.*

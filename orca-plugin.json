@@ -8,7 +8,7 @@
     "name": "eldridgeh",
     "url": "https://github.com/eldridgeh"
   },
-  "description": "Trace Kubernetes incidents across workloads, metrics, logs and events. Manage nodes, storage and Helm alongside your Orca agents.",
+  "description": "Investigate Kubernetes workloads, metrics and logs with optional agent tools. Orca shows “Full access” because Keel runs as your OS user to read kubeconfig, connect to clusters and run Helm.",
   "license": "Apache-2.0",
   "repository": "https://github.com/eldridgeh/keel",
   "engines": {
