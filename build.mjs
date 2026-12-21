@@ -17,7 +17,9 @@ const script = outputFiles
   .text.replace(/<\/script/gi, '<\\/script')
 const style = outputFiles.find((f) => f.path.endsWith('.css')).text
 const html = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Keel for Kubernetes</title><style>${style}</style></head><body><div id="root"></div><script>${script}</script></body></html>`
+// Orca selects the editor bridge by entry path, even in the sidebar.
 await writeFile('panel.html', html)
+await writeFile('workspace.html', html)
 
 // Package the Node side too. Worker and stdio are independent entry points
 // that share the same client, avoiding two copies of the Kubernetes SDK.

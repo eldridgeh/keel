@@ -13,6 +13,17 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { workspaceViews } from '../src/workspace.mjs'
 
+test('Orca can distinguish the sidebar from the workspace editor by entry path', async () => {
+  const { contributes } = JSON.parse(
+    await readFile(new URL('../orca-plugin.json', import.meta.url), 'utf8'),
+  )
+  const panel = contributes.panels.find((p) => p.id === 'keel').entry
+  const editor = contributes.customEditors.find((e) => e.id === 'workspace').entry
+  assert.notEqual(panel.toLowerCase(), editor.toLowerCase())
+  const load = (entry) => readFile(new URL('../' + entry, import.meta.url))
+  assert.ok((await load(panel)).equals(await load(editor)), 'Both views need the same UI bundle')
+})
+
 test('wide view never falls back to another workspace or overwrites a marker', async (t) => {
   const path = await mkdtemp(join(tmpdir(), 'keel-view-'))
   t.after(() => rm(path, { recursive: true, force: true }))

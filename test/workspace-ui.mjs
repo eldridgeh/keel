@@ -41,7 +41,7 @@ async function open(width, token) {
   }, token)
   await p.addInitScript(installFixture)
   frames.push(p)
-  await p.goto(new URL('../panel.html', import.meta.url).href)
+  await p.goto(new URL(token ? '../workspace.html' : '../panel.html', import.meta.url).href)
   return p
 }
 activate({
