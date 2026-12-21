@@ -17,23 +17,16 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: main
           fetch-depth: 0
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
+          package-manager-cache: false
       - name: Install verified Orca CLI
-        shell: bash
-        run: |
-          set -euo pipefail
-          cd "$RUNNER_TEMP"
-          curl --fail --location --retry 3 --output orca.tgz https://github.com/stablyai/orca/releases/download/v1.4.315/orca-server-linux-x64.tar.gz
-          echo '6e6e4cb367986dd319c2d15b2cd1f9254b6a5f83b6ff2742e40da4a2397cb91a  orca.tgz' | sha256sum --check
-          mkdir -p orca
-          tar -xzf orca.tgz -C orca --strip-components=1
-          echo "ORCA=$RUNNER_TEMP/orca/bin/orca-ide" >> "$GITHUB_ENV"
+        run: bash scripts/install-orca-ci.sh
       - name: Publish tag and catalog together
         run: |
           git config user.name 'github-actions[bot]'
