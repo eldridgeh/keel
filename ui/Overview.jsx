@@ -7,12 +7,9 @@ import React, {
   useState,
 } from 'react'
 import {
-  ArrowUpRight,
   Box,
   Boxes,
   CheckCircle2,
-  ChevronLeft,
-  ChevronRight,
   CircleAlert,
   CircleDashed,
   Clock3,
@@ -570,7 +567,7 @@ function RecentLogs({ pod, call, openLogs, notify }) {
         <span>{pod.spec?.containers?.[0]?.name} · UTC</span>
         <Permit checks={logCheck(pod)}>
           <button className="ov-link" onClick={openLogs}>
-            Open logs <ArrowUpRight size={15} />
+            Open logs
           </button>
         </Permit>
       </div>
@@ -637,7 +634,7 @@ function Facts({ obj, go, scope }) {
           <h3>Resource details</h3>
           <Permit checks={inspectorChecks('Describe', scope, obj)}>
             <button className="ov-link" onClick={() => go('Describe')}>
-              Describe <ArrowUpRight size={15} />
+              Describe
             </button>
           </Permit>
         </div>
@@ -689,11 +686,7 @@ function Facts({ obj, go, scope }) {
   )
 }
 
-function sliceAt(items, index, size) {
-  const pages = Math.max(1, Math.ceil(items.length / size))
-  const start = Math.min(index, pages - 1) * size
-  return [items.slice(start, start + size), pages, start / size]
-}
+const podBatch = 4
 
 function ServiceDialog({ service, call, close, openResource, current }) {
   const dialog = useRef(null)
@@ -776,7 +769,7 @@ function ServiceDialog({ service, call, close, openResource, current }) {
                 className="ov-link"
                 onClick={() => visit({ ...service, kind: 'Service' })}
               >
-                Open service <ArrowUpRight size={15} />
+                Open service
               </button>
             </Permit>
           )}
@@ -831,7 +824,7 @@ function ServiceDialog({ service, call, close, openResource, current }) {
                               })
                             }
                           >
-                            {target.name} <ArrowUpRight size={13} />
+                            {target.name}
                           </button>
                         </Permit>
                       ) : (
@@ -881,11 +874,10 @@ export default function Overview({
 }) {
   const [view, setView] = useState({
     selection: '',
-    page: 0,
-    svcIndex: 0,
+    podLimit: podBatch,
     ...podView,
   })
-  const { selection, page, svcIndex } = view
+  const { selection, podLimit } = view
   const [details, setDetails] = useState(null)
   function change(patch) {
     const next = { ...view, ...patch }
@@ -917,11 +909,7 @@ export default function Overview({
       </div>
     )
   const owner = obj.metadata.name
-  const service =
-    obj.kind !== 'Service' &&
-    services.length > 0 &&
-    services[svcIndex % services.length]
-  const [shown, pages, index] = sliceAt(group, page, 4)
+  const shown = group.slice(0, podLimit)
   const active =
     shown.find((p) => keyOf(p) === selection) ||
     shown.find((p) => health(p)[0] === 'red') ||
@@ -968,25 +956,6 @@ export default function Overview({
       <section className="ov-card">
         <div className="ov-title">
           <h3>Workload map</h3>
-          {pages > 1 && (
-            <div className="ov-switch">
-              <button
-                aria-label="Previous pods"
-                disabled={!index}
-                onClick={() => change({ page: index - 1 })}
-              >
-                <ChevronLeft size={15} />
-              </button>
-              {index * 4 + 1}–{index * 4 + shown.length} of {group.length}
-              <button
-                aria-label="Next pods"
-                disabled={index === pages - 1}
-                onClick={() => change({ page: index + 1 })}
-              >
-                <ChevronRight size={15} />
-              </button>
-            </div>
-          )}
           {obj.kind === 'Deployment' && (
             <Permit checks={inspectorChecks('Revisions', scope, obj)}>
               <button className="ov-link" onClick={() => go('Revisions')}>
@@ -995,36 +964,28 @@ export default function Overview({
             </Permit>
           )}
         </div>
-        <div className={'ov-map' + (pages > 1 ? ' ov-paged' : '')}>
-          {service && (
+        <div className="ov-map">
+          {obj.kind !== 'Service' && services.length > 0 && (
             <>
               <div className="ov-services">
-                <button
-                  className="ov-node"
-                  onClick={() => setDetails(service)}
-                  title={'View service ' + podName(service)}
-                >
-                  <Network size={19} />
-                  <span>
-                    <small>
-                      Service{' '}
-                      {service.spec?.ports?.[0]?.port &&
-                        '· :' + service.spec.ports[0].port}
-                    </small>
-                    <strong>{podName(service)}</strong>
-                  </span>
-                </button>
-                {services.length > 1 && (
+                {services.map((service) => (
                   <button
-                    className="ov-link"
-                    onClick={() =>
-                      change({ svcIndex: (svcIndex + 1) % services.length })
-                    }
+                    key={keyOf(service)}
+                    className="ov-node"
+                    onClick={() => setDetails(service)}
+                    title={'View service ' + podName(service)}
                   >
-                    Next service · {(svcIndex % services.length) + 1}/
-                    {services.length} <ChevronRight size={14} />
+                    <Network size={19} />
+                    <span>
+                      <small>
+                        Service{' '}
+                        {service.spec?.ports?.[0]?.port &&
+                          '· :' + service.spec.ports[0].port}
+                      </small>
+                      <strong>{podName(service)}</strong>
+                    </span>
                   </button>
-                )}
+                ))}
               </div>
               <i className="ov-edge ov-service-edge" />
             </>
@@ -1058,6 +1019,21 @@ export default function Overview({
             })}
           </div>
         </div>
+        {shown.length < group.length && (
+          <div className="ov-more">
+            <button
+              className="ov-link"
+              onClick={() =>
+                change({
+                  podLimit: podLimit + podBatch,
+                  selection: keyOf(active),
+                })
+              }
+            >
+              Show more pods ({shown.length} of {group.length})
+            </button>
+          </div>
+        )}
         <div className="ov-detail">
           <Health size={19} style={{ color: 'var(--' + tone + ')' }} />
           <div>
@@ -1070,7 +1046,7 @@ export default function Overview({
                   onClick={() => openResource({ ...active, kind: 'Pod' })}
                   title={'Open pod ' + activeName}
                 >
-                  {activeName} <ArrowUpRight size={12} />
+                  {activeName}
                 </button>
               </Permit>
             )}
