@@ -51,7 +51,7 @@
         "extensions": [
           ".keelview"
         ],
-        "entry": "panel.html"
+        "entry": "workspace.html"
       }
     ]
   },

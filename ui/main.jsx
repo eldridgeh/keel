@@ -1,3 +1,4 @@
+import ResourceNav from './ResourceNav.jsx'
 import Workspace, { ViewIcon, viewLabel } from './Workspace.jsx'
 import React, {
   useState,
@@ -1064,7 +1065,10 @@ function App({ selection, move }) {
                   </>
                 )}
               </div>
-              <nav aria-label="Resource views">
+              <ResourceNav
+                labels={[...tabs, ...shortcuts.map((mode) => views[mode][0])]}
+                active={tab}
+              >
                 {tabs.map((x) => (
                   <Permit
                     key={x}
@@ -1107,7 +1111,7 @@ function App({ selection, move }) {
                     </button>
                   </Permit>
                 ))}
-              </nav>
+              </ResourceNav>
               <div ref={area} className="content">
                 {obj && linking && tab === 'Overview' ? (
                   <Wave label="Reading related resources" />

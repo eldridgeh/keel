@@ -36,7 +36,7 @@ if (git('tag', '--list', previousTag)) {
 }
 
 const inputs = ['orca-plugin.json', 'package.json', 'package-lock.json', '*.mjs',
-  'ui', 'src', 'runtime', 'panel.html', 'assets', ':(exclude)test', ':(exclude)scripts']
+  'ui', 'src', 'runtime', 'panel.html', 'workspace.html', 'assets', ':(exclude)test', ':(exclude)scripts']
 if (git('diff', '--name-only', last.commit, 'HEAD', '--', ...inputs)) {
   const current = parts(manifest.version)
   const differing = current.findIndex((n, i) => n !== previous[i])
@@ -61,7 +61,7 @@ if (git('diff', '--name-only', last.commit, 'HEAD', '--', ...inputs)) {
   run('npm', 'ci', '--no-audit', '--no-fund')
   run('npm', 'run', 'build')
   run('npm', 'test')
-  git('add', '--', 'orca-plugin.json', 'package.json', 'package-lock.json', 'mcp.mjs', 'runtime', 'panel.html')
+  git('add', '--', 'orca-plugin.json', 'package.json', 'package-lock.json', 'mcp.mjs', 'runtime', 'panel.html', 'workspace.html')
   if (git('diff', '--cached', '--name-only')) git('commit', '-m', 'Build Keel v' + version)
   assert.equal(git('status', '--porcelain'), '')
   const release = JSON.parse(output(cli, 'plugin', 'release-entry', '.', '--json')).result.entry
