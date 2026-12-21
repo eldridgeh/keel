@@ -7,6 +7,8 @@ import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { createConnection } from 'node:net'
+import { setTimeout as delay } from 'node:timers/promises'
 import { createServer } from 'node:http'
 import { once } from 'node:events'
 import start, { deactivate } from '../runtime/worker.mjs'
@@ -27,7 +29,9 @@ test(
     })
 
     const reviews = []
+    let requests = 0
     const endpoint = createServer(async (req, res) => {
+      requests++
       const path = req.url.split('?')[0]
       if (path.startsWith('/apis/authorization.k8s.io/v1/')) {
         let body = ''
@@ -91,12 +95,16 @@ test(
           },
         ],
         contexts: [
+          { name: 'other', context: { cluster: 'demo', user: 'admin' } },
           {
             name: 'sample',
             context: { cluster: 'demo', namespace: 'cart', user: 'test' },
           },
         ],
-        users: [{ name: 'test', user: { token: 'fake-test-token' } }],
+        users: [
+          { name: 'admin', user: { token: 'synthetic' } },
+          { name: 'test', user: { token: 'fake-test-token' } },
+        ],
       }),
     )
     let panel
@@ -250,6 +258,64 @@ test(
       arguments: { ...scope, context: '' },
     })
     assert.equal(invalid.isError, true)
+    // Test the bundled stdio entry against two identities in the same file.
+    assert.deepEqual(
+      (await call('keel_contexts')).contexts.map((c) => c.name),
+      ['sample'],
+    )
+    const before = requests
+    const other = { ...scope, context: 'other' }
+    const remote = { context: 'other', namespace: 'cart' }
+    for (const [name, args] of [
+      ['keel_get', other],
+      ['keel_delete', other],
+      ['keel_releases', remote],
+      ['keel_monitor_catalog', { context: 'other' }],
+      [
+        'keel_exec',
+        { ...remote, name: 'frontend', container: 'sidecar', argv: ['true'] },
+      ],
+      ['keel_forward', { ...other, remote: 8080 }],
+    ]) {
+      const rejected = await client.callTool({ name, arguments: args })
+      assert.equal(rejected.isError, true, name)
+      assert.match(rejected.content[0].text, /exact context selected/, name)
+    }
+    assert.equal(requests, before)
+    const select = (context, extra = {}) =>
+      panel({ op: 'save', ...scope, context, binding, config: '', ...extra })
+    const forward = await call('keel_forward', { ...scope, remote: 8080 })
+    assert.ok(forward > 0)
+    await select('other')
+    assert.equal(
+      (await client.callTool({ name: 'keel_get', arguments: other })).isError,
+      true,
+    )
+    await select('sample')
+    assert.equal(
+      (await client.callTool({ name: 'keel_get', arguments: scope })).isError,
+      true,
+    )
+    await delay(1500)
+    const socket = createConnection(forward, '127.0.0.1')
+    await assert.rejects(once(socket, 'connect'), { code: 'ECONNREFUSED' })
+    await select('other')
+    assert.equal((await call('keel_selection')).context, 'other')
+    assert.equal((await call('keel_contexts')).current, 'other')
+    assert.equal((await call('keel_get', other)).metadata.uid, 'p-1')
+    await select('sample', { loading: true })
+    assert.equal((await call('keel_selection')).loading, true)
+    assert.equal(
+      (await client.callTool({ name: 'keel_get', arguments: scope })).isError,
+      true,
+    )
+    await select('sample')
+    await call('keel_selection')
+    await select('')
+    assert.equal(
+      (await client.callTool({ name: 'keel_get', arguments: scope })).isError,
+      true,
+    )
     const replacement = join(home, 'new kubeconfig')
     await writeFile(replacement, await readFile(cfg))
     const next = await bindingFor(replacement)
@@ -294,5 +360,8 @@ test(
     const node = await call('keel_selection')
     assert.equal(node.namespace, '')
     assert.equal(node.stale, true)
+    const denied = await client.callTool({ name: 'keel_get', arguments: scope })
+    assert.equal(denied.isError, true)
+    assert.match(denied.content[0].text, /stale/)
   },
 )

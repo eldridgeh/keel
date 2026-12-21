@@ -22,7 +22,7 @@ const fields = {
   context: {
     type: 'string',
     description:
-      'Exact context name in the kubeconfig currently loaded in Keel.',
+      'Exact context returned by keel_selection. Change contexts in the panel.',
   },
   namespace: {
     type: 'string',
@@ -70,7 +70,7 @@ const tools = [
     'selection',
     'Read the current Keel view, focused pod, container or incident, and the underlying resource UID. Rebind this session after a cluster change. Check the returned context and focus before writes.',
   ],
-  ['contexts', 'List contexts in the kubeconfig loaded by Keel.'],
+  ['contexts', 'Return only the context selected in Keel.'],
   ['resources', 'Discover API resource kinds, including CRDs.', ['context']],
   ['namespaces', 'List namespaces in the specified context.', ['context']],
   [
@@ -244,7 +244,13 @@ const tools = [
 if (new Set(tools.map((t) => t.tool.name)).size !== tools.length)
   throw Error('Duplicate MCP tool name.')
 const bindingKey = (s) =>
-  s.stamp && s.context ? JSON.stringify([s.profile, s.context, s.stamp]) : null
+  s.profile && s.config && s.stamp && s.context && s.revision
+    ? JSON.stringify([s.profile, s.config, s.context, s.stamp, s.revision])
+    : null
+const changed = () =>
+  Error(
+    'Keel changed clusters or kubeconfigs. Read keel_selection and verify the target before continuing.',
+  )
 let pinned = bindingKey(await selection().catch(() => ({})))
 server.setRequestHandler(ListToolsRequestSchema, async () => ({
   tools: tools.map((t) => t.tool),
@@ -279,20 +285,27 @@ server.setRequestHandler(
         throw Error(
           'Open Keel and select a working kubeconfig on this host first.',
         )
-      if (op === 'selection') pinned = target
-      if (!pinned) pinned = target
-      if (pinned !== target)
-        throw Error(
-          'Keel changed clusters or kubeconfigs. Read keel_selection and verify the target before continuing.',
-        )
-      const a = { ...args, op, config: s.config }
+      if (op !== 'selection') {
+        if (s.stale || s.loading)
+          throw Error(
+            'Keel selection is stale or loading. Refresh the panel and read keel_selection.',
+          )
+        if (pinned !== target) throw changed()
+        if (args.context !== undefined && args.context !== s.context)
+          throw Error(
+            'Use the exact context selected in Keel. Read keel_selection first.',
+          )
+      }
+      const checkSelection = async () => {
+        if (bindingKey(await selection()) !== target) throw changed()
+      }
+      const a = { ...args, op, config: s.config, context: s.context }
       if (op === 'fleet.drain') a.signal = signal
       if (op === 'rollback') a.kind = 'deployments.apps'
       if (op === 'runJob') a.kind = 'cronjobs.batch'
       if (
         ['delete', 'scale', 'restart', 'rollback', 'runJob'].includes(op) &&
         s.uid &&
-        s.context === a.context &&
         s.kind === a.kind &&
         s.name === a.name &&
         s.ns === a.namespace
@@ -300,16 +313,37 @@ server.setRequestHandler(
         a.uid ||= s.uid
       if (args.continueToken && !args.pageSize)
         throw Error('Provide the same pageSize as the first request.')
-      const value = await withBinding(s.stamp, async () => {
-        await verifyBinding(s.config)
-        return op === 'selection'
-          ? publicSelection(s)
-          : op.startsWith('ops.')
+      const value = await withBinding(
+        s.stamp,
+        async () => {
+          await verifyBinding(s.config)
+          if (op === 'selection') {
+            if (pinned !== target) cleanup()
+            pinned = s.stale || s.loading ? null : target
+            return publicSelection(s)
+          }
+          if (op === 'contexts') {
+            const { contexts } = await cluster(a)
+            return {
+              current: s.context,
+              contexts: contexts.filter((c) => c.name === s.context),
+            }
+          }
+          if (op === 'ops.forward' || op === 'ops.exec')
+            a.checkSelection = () =>
+              withBinding(
+                s.stamp,
+                () => verifyBinding(s.config),
+                checkSelection,
+              )
+          return op.startsWith('ops.')
             ? ops(a)
             : op.includes('.')
               ? feature(a)
               : cluster(a)
-      })
+        },
+        checkSelection,
+      )
       return {
         content: [
           {

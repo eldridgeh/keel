@@ -142,8 +142,8 @@ export async function configStamp(config) {
   )
   return createHash('sha256').update(JSON.stringify(stats)).digest('hex')
 }
-export function withBinding(stamp, action) {
-  return binding.run(stamp, action)
+export function withBinding(stamp, action, checkSelection) {
+  return binding.run({ stamp, checkSelection }, action)
 }
 function changed() {
   return Object.assign(
@@ -155,7 +155,8 @@ function changed() {
 }
 
 export async function verifyBinding(config) {
-  const expected = binding.getStore()
+  const { stamp: expected, checkSelection } = binding.getStore() || {}
+  if (checkSelection) await checkSelection()
   let signature
   try {
     signature = await configStamp(config)

@@ -7,7 +7,7 @@
       "id": "eldridgeh.keel",
       "source": {
         "kind": "git",
-        "url": "git@github.com:eldridgeh/keel.git",
+        "url": "https://github.com/eldridgeh/keel.git",
         "ref": "main"
       },
       "description": "Trace Kubernetes incidents across workloads, metrics, logs and events. Manage nodes, storage and Helm alongside your Orca agents.",
