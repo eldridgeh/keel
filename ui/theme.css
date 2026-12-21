@@ -405,18 +405,56 @@ main {
 nav {
   display: flex;
   gap: clamp(12px, 2vw, 30px);
-  overflow: auto;
-  scrollbar-width: none;
+  position: relative;
+  overflow: clip;
   border-bottom: 1px solid var(--line);
   flex: none;
 }
-nav button {
+nav > button,
+.viewMeasure span {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-weight: 500;
   padding: 10px 1px 13px;
   position: relative;
   border-radius: 0;
   white-space: nowrap;
 }
-nav button::after {
+nav .viewMore {
+  margin-left: auto;
+  anchor-name: --view-more;
+}
+.viewMeasure {
+  position: absolute;
+  visibility: hidden;
+  display: flex;
+  gap: inherit;
+  width: max-content;
+  pointer-events: none;
+}
+.viewMenu {
+  position: fixed;
+  position-anchor: --view-more;
+  inset: anchor(bottom) anchor(right) auto auto;
+  margin: 4px 0 0;
+  width: min(178px, 90vw);
+  max-height: 50dvh;
+  overflow-y: auto;
+  padding: 5px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--panel);
+  box-shadow: 0 8px 24px #0003;
+}
+.viewMenu button {
+  width: 100%;
+  padding: 8px 10px;
+  justify-content: flex-start;
+  color: var(--fg);
+}
+nav > button::after {
   content: '';
   position: absolute;
   bottom: 0;
@@ -433,8 +471,9 @@ nav button.on {
 nav button.on::after {
   transform: scaleX(1);
 }
-nav button:not(:disabled):hover {
+nav > button:not(:disabled):hover {
   background: transparent;
+  color: var(--blue);
 }
 .content {
   flex: 1;

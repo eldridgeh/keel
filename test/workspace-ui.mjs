@@ -106,6 +106,61 @@ try {
   const services = side.locator('.ov-services .ov-node')
   await services.nth(1).waitFor()
   assert.equal(await services.count(), 2)
+  const nav = side.getByRole('navigation', { name: 'Resource views' })
+  const more = nav.getByRole('button', { name: 'More', exact: true })
+  async function checkNav(width) {
+    await side.setViewportSize({ width, height: 820 })
+    await side.evaluate(
+      () =>
+        new Promise((resolve) =>
+          requestAnimationFrame(() => requestAnimationFrame(resolve)),
+        ),
+    )
+    const labels = await nav.evaluate((bar) => {
+      const bounds = bar.getBoundingClientRect()
+      const buttons = [...bar.querySelectorAll(':scope > button')]
+      for (const button of buttons) {
+        const rect = button.getBoundingClientRect()
+        if (
+          rect.left < bounds.left - 0.5 ||
+          rect.right > bounds.right + 0.5 ||
+          button.scrollWidth > button.clientWidth
+        )
+          throw Error(
+            'Clipped resource view at ' +
+              innerWidth +
+              ': ' +
+              button.textContent,
+          )
+      }
+      return buttons.map((b) => b.textContent.trim())
+    })
+    assert(labels.includes('Overview'))
+    if (width <= 280) assert(labels.includes('More'))
+    if (width >= 1220) assert(!labels.includes('More'))
+    if (process.env.SHOTS)
+      await nav.screenshot({
+        path: process.env.SHOTS + '/nav-' + width + '.png',
+      })
+  }
+  for (const width of [220, 279, 360, 440, 600, 760, 761, 880, 1220])
+    await checkNav(width)
+  await checkNav(279)
+  await more.click()
+  const describe = nav.getByRole('button', { name: 'Describe', exact: true })
+  await describe.waitFor()
+  if (process.env.SHOTS)
+    await side.screenshot({ path: process.env.SHOTS + '/menu.png' })
+  await side.keyboard.press('Escape')
+  await describe.waitFor({ state: 'hidden' })
+  await more.click()
+  await describe.click()
+  await nav
+    .locator(':scope > button[aria-current="page"]')
+    .filter({ hasText: 'Describe' })
+    .waitFor()
+  await nav.getByRole('button', { name: 'Overview', exact: true }).click()
+  await services.nth(1).waitFor()
   for (const width of [220, 320, 380, 530, 690, 800, 990, 1220]) {
     await side.setViewportSize({ width, height: 820 })
     assert(
