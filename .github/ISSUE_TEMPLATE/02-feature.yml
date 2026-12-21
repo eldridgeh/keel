@@ -1,0 +1,27 @@
+name: Feature request
+description: Describe a Kubernetes workflow Keel could make easier.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Browse the [guides](https://github.com/eldridgeh/keel/wiki) and [open requests](https://github.com/eldridgeh/keel/issues) before filing.
+        Use synthetic examples. Keep cluster details and agent conversations private.
+  - type: textarea
+    id: workflow
+    attributes:
+      label: What are you trying to do?
+      description: Describe where you start, what gets in the way and any workaround you use today.
+    validations:
+      required: true
+  - type: textarea
+    id: outcome
+    attributes:
+      label: What would a good result look like?
+      description: Give one example of how you would know the change works.
+    validations:
+      required: true
+  - type: textarea
+    id: access
+    attributes:
+      label: Access and safety considerations
+      description: Would this read sensitive data, send information to an agent or change cluster resources?

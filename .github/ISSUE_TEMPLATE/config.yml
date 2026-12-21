@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Report a security concern privately
+    url: https://github.com/eldridgeh/keel/security/advisories/new
+    about: Send sensitive details directly to the maintainer.
+  - name: Installation and troubleshooting
+    url: https://github.com/eldridgeh/keel/wiki
+    about: Find setup instructions, permission guidance and illustrated examples.

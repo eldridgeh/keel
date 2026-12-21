@@ -1,6 +1,6 @@
 # Reporting a security concern
 
-Use [Report a vulnerability](https://github.com/eldridgeh/keel/security/advisories/new) when available. If the form is unavailable, contact the repository owner privately through an established channel. If you need a channel, open an issue titled **Private contact requested** with only a request for a private conversation. Keep all technical details private.
+Use [Report a vulnerability](https://github.com/eldridgeh/keel/security/advisories/new) when available. If the form is unavailable, contact the repository owner privately through an established channel. Keep technical details out of public issues, pull requests and comments.
 
 Include your Keel and Orca versions, operating system, installation method, expected access and observed behavior. Use a synthetic reproduction if possible. Never include kubeconfigs, credentials, cluster addresses, raw logs, customer data or unredacted screenshots.
 
